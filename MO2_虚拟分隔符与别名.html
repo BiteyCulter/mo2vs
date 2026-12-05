@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>MO2 虚拟分隔符与别名</title>
+<style>
+  :root {
+    --ink:#172a30; --secondary:#455b62; --muted:#596c72; --line:#d9e2e2;
+    --teal:#086957; --teal-dark:#085646; --tint:#e4f3eb; --paper:#fff;
+    --page:#f1f4f3; --band:#1c3739; --step:21px; --radius:12px;
+    font:16px/1.55 "Segoe UI","Microsoft YaHei UI","Noto Sans CJK SC",system-ui,sans-serif;
+    color:var(--ink); background:var(--page);
+  }
+  * {box-sizing:border-box}
+  body {margin:0}
+  button,input,select {font:inherit;color:inherit}
+  button {cursor:pointer}
+  button:disabled {cursor:default;opacity:.46}
+  :focus-visible {outline:3px solid #00876d;outline-offset:2px}
+  button {border:1px solid var(--line);border-radius:7px;background:var(--paper);line-height:1.3;padding:9px 13px;font-size:.875rem;font-weight:600}
+  button:hover:enabled {border-color:#9eafa9;background:#f1f6f3}
+  .primary {background:var(--teal);border-color:var(--teal);color:white}
+  .primary:hover:enabled {background:var(--teal-dark);border-color:var(--teal-dark)}
+  .mono,code,pre {font-family:"Cascadia Code","SFMono-Regular",Consolas,"Liberation Mono",monospace}
+  [hidden] {display:none!important}
+  .bar {background:var(--band);color:#fff}
+  .bar-inner,main {width:min(1256px,calc(100% - 64px));margin:0 auto}
+  .bar-inner {height:54px;display:flex;align-items:center;justify-content:space-between;gap:15px}
+  .brand,.context,.row-name,.bar-title,.inline,.glyph-line {display:flex;align-items:center}
+  .brand {gap:12px;font-weight:650;letter-spacing:.005em}
+  .monogram {background:#b2e9c6;color:#153a32;border-radius:5px;font:750 .79rem/1.2 "Segoe UI",sans-serif;letter-spacing:.03em;padding:4px 6px}
+  .context {gap:9px;color:#e2ece8;font-size:.82rem}
+  .context .slash {color:#a3b9b1}
+  main {padding:28px 0 24px}
+  .intro {display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:20px}
+  h1,h2,h3,p {margin:0}
+  h1 {font-size:clamp(1.55rem,2.3vw,2rem);letter-spacing:-.04em;line-height:1.32;font-weight:720}
+  .intro p {margin-top:6px;color:var(--secondary);font-size:.93rem}
+  .reset {background:transparent;color:var(--secondary);white-space:nowrap}
+  .workspace {display:grid;grid-template-columns:minmax(0,1fr) minmax(285px,322px);gap:16px;align-items:start}
+  .panel {background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;box-shadow:0 2px 6px #173b3108}
+  .pane-head {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);min-height:63px}
+  .tabs {display:inline-flex;align-items:center;padding:3px;background:#edf2ef;border-radius:8px;gap:2px}
+  .tabs button {background:transparent;color:var(--secondary);border:1px solid transparent;padding:7px 12px;white-space:nowrap}
+  .tabs button[aria-pressed=true] {background:white;color:var(--ink);border-color:#d3dfd7;box-shadow:0 1px 3px #132c2310}
+  .tabs button:hover:enabled {background:#f8fbf9}
+  .plus {font:500 1.14rem/1 "Segoe UI",sans-serif;margin-right:5px;vertical-align:-1px}
+  .head-label {font-size:1rem;font-weight:680}
+  .stat {font-size:.78rem;color:var(--muted);font-variant-numeric:tabular-nums}
+  .row-base {display:grid;grid-template-columns:minmax(0,1fr) 85px;align-items:center;column-gap:8px;padding:0 19px}
+  .colheads {height:34px;background:#f5f7f6;border-bottom:1px solid var(--line);font-size:.77rem;font-weight:650;color:var(--secondary)}
+  .colheads span:last-child {text-align:right}
+  .tree-row {min-height:37px;position:relative;cursor:grab;user-select:none;border-bottom:1px solid #e9eeeb}
+  .tree-row:last-child {border-bottom:0}
+  .tree-row:hover {background:#f6faf7}
+  .tree-row:focus-visible {outline-offset:-3px}
+  .tree-row.group {background:#eff3f1;color:#28483f}
+  .tree-row.group[data-depth="0"] {background:#e6eeea}
+  .tree-row.group:hover {background:#e0eae4}
+  .tree-row.selected {background:var(--tint);box-shadow:inset 3px 0 #0b825e}
+  .tree-row.selected .mod-button {font-weight:680}
+  .row-name {gap:7px;min-width:0;padding:5px 0 5px calc(var(--depth)*var(--step));position:relative}
+  .row-name::before {content:"";position:absolute;left:0;inset-block:0;width:calc(var(--depth)*var(--step));background:repeating-linear-gradient(to right,transparent 0,transparent calc(var(--step) - 1px),#cbdad1 calc(var(--step) - 1px),#cbdad1 var(--step));background-size:var(--step) 100%;pointer-events:none;opacity:.66}
+  .row-name .node-text {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .group .node-text {font-weight:660;font-size:.92rem}
+  .mod .node-text {font-size:.92rem}
+  .original {color:#405b58;font-weight:450}
+  .tree-row .prio {text-align:right;font:550 .865rem/1.2 "Cascadia Code",Consolas,monospace;color:#415453;font-variant-numeric:tabular-nums}
+  .tree-row.group .prio {color:#536d61;font-size:.79rem}
+  .tree-row input[type=checkbox] {accent-color:var(--teal);width:15px;height:15px;cursor:pointer;margin:2px 2px 2px 5px;flex:none}
+  .disabled-mod .node-text {color:#687577}
+  .twisty {border:0;background:transparent;width:22px;height:25px;padding:0;display:grid;place-items:center;flex:none}
+  .twisty:hover:enabled {background:#d3e5da}
+  .twisty::before {content:"";width:6px;height:6px;border:solid #476257;border-width:0 1.6px 1.6px 0;transform:translateY(-1px) rotate(45deg)}
+  .twisty.closed::before {transform:translateX(-1px) rotate(-45deg)}
+  .folder {width:15px;height:11px;border:1.5px solid #47765b;border-radius:2px;background:#e1ede1;flex:none;position:relative;margin:2px 1px 0 0}
+  .folder::before {content:"";position:absolute;left:-1.5px;top:-4px;width:7px;height:4px;border-radius:2px 2px 0 0;background:#e1ede1;border:1.5px solid #47765b;border-bottom:0}
+  .tree-row.drop-before::after,.tree-row.drop-after::after {content:"";position:absolute;left:7px;right:7px;height:3px;background:#008466;pointer-events:none;z-index:2}
+  .tree-row.drop-before::after {top:0}
+  .tree-row.drop-after::after {bottom:0}
+  .tree-row.drop-inside {outline:2px solid #008466;outline-offset:-2px;background:#d9eee2}
+  .tree-row.dragging {opacity:.55;cursor:grabbing}
+  .panel-foot {display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;min-height:43px;padding:9px 18px;background:#fcfdfc;border-top:1px solid var(--line);color:var(--muted);font-size:.77rem}
+  .source-pane {padding:22px 20px 25px;min-height:360px}
+  .source-pane h2 {font-size:1rem}
+  .source-pane p {color:var(--secondary);font-size:.875rem;margin:5px 0 14px}
+  pre {background:#19312f;color:#e3f3e7;border-radius:8px;margin:0;padding:16px;overflow:auto;font-size:.87rem;line-height:1.75;tab-size:2}
+  .detail-head {margin:0 18px;padding:15px 0 13px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .detail-head h2 {font-size:1rem;font-weight:680}
+  .type {font-size:.75rem;color:#365c51;background:#eaf3ed;border-radius:5px;padding:2px 7px;font-weight:600}
+  .detail-body {padding:15px 18px 18px}
+  .detail-body h3 {font-size:1.3rem;font-weight:650;letter-spacing:-.035em;overflow-wrap:anywhere;line-height:1.4;margin:0 0 12px}
+  dl {margin:0}
+  .fact {display:grid;grid-template-columns:78px minmax(0,1fr);gap:10px;align-items:baseline;margin:7px 0}
+  dt {color:var(--muted);font-size:.81rem}
+  dd {margin:0;font-size:.875rem;color:var(--ink);overflow-wrap:anywhere}
+  .divider {height:1px;background:var(--line);margin:16px 0}
+  label.field {font-size:.85rem;font-weight:650;display:block;margin-bottom:6px}
+  input[type=text],select {background:white;border:1px solid #b9c9c0;border-radius:6px;padding:8px 10px;font-size:.9rem;width:100%;height:39px}
+  input[type=text]:focus,select:focus {outline:2px solid #269379;outline-offset:0}
+  select {padding-right:28px}
+  .form-actions {display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .caption {color:var(--muted);font-size:.78rem}
+  .preview-name {margin:11px 0 0;padding:9px 11px;border-left:2px solid #88b6a0;background:#f4f8f5;overflow-wrap:anywhere}
+  .preview-name .caption {display:block;margin-bottom:1px}
+  .preview-name output {font-size:.915rem;font-weight:625}
+  .move-btn {width:100%;color:var(--teal-dark);background:#f5faf6}
+  .group-actions {display:flex;gap:8px;align-items:center;margin-top:10px}
+  .minor {background:transparent;color:var(--secondary);font-weight:500}
+  .minor:hover:enabled {background:#f6f8f7}
+  .live {min-height:23px;margin-top:12px;color:var(--secondary);font-size:.855rem}
+  dialog {border:1px solid var(--line);border-radius:14px;width:min(435px,calc(100% - 32px));padding:0;color:var(--ink);box-shadow:0 24px 72px #122d3044}
+  dialog::backdrop {background:#12292468}
+  .dialog-inner {padding:21px}
+  dialog h2 {margin:0 0 15px;font-size:1.23rem}
+  .modal-field {margin:12px 0}
+  .dialog-actions {margin-top:20px;display:flex;justify-content:flex-end;gap:8px}
+  .help {font-size:.82rem;color:var(--secondary);margin-top:8px}
+  @media (min-width:1450px) {main {padding-top:36px}.tree-row {min-height:40px}}
+  @media (max-width:930px) {
+    .bar-inner,main {width:calc(100% - 32px)}.workspace {grid-template-columns:minmax(0,1fr) 267px;gap:12px}
+    :root {--step:15px}.row-base {padding-inline:12px;grid-template-columns:minmax(0,1fr) 61px}.pane-head {padding-inline:12px}
+    .detail-body {padding-inline:14px}.detail-head {margin-inline:14px}.tabs button {padding-inline:8px}
+  }
+  @media (max-width:740px) {
+    .workspace {grid-template-columns:1fr}.bar-inner {height:46px}main {padding-top:19px}
+    .intro {align-items:flex-start;margin-bottom:14px}.intro p {font-size:.83rem}
+    .pane-head {min-height:52px;padding-block:9px}.tree-row {min-height:37px}.detail-body {padding-bottom:15px}
+  }
+  @media (max-width:430px) {
+    .bar-inner,main {width:calc(100% - 20px)}.brand {font-size:.85rem;gap:7px}.context {font-size:.73rem;gap:5px}
+    :root {--step:10px}.row-base {padding-inline:9px;grid-template-columns:minmax(0,1fr) 45px;column-gap:3px}
+    .row-name {gap:4px}.mod .node-text {font-size:.84rem}.group .node-text {font-size:.85rem}
+    .pane-head {padding-inline:9px;gap:4px}.pane-head button {font-size:.8rem}.tabs button {padding-inline:7px}
+    .panel-foot {padding-inline:11px;gap:3px}.reset {font-size:.78rem;padding:7px 8px}
+  }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-inner">
+    <div class="brand"><span class="monogram">MO2</span><span>左栏交互演示</span></div>
+    <div class="context"><span>Skyrim SE</span><span class="slash">/</span><span>示例配置</span></div>
+  </div>
+</header>
+<main>
+  <div class="intro">
+    <div><h1>虚拟分隔符与别名</h1><p>按真实优先级排列模组。分隔符可以同名，也可以嵌套。</p></div>
+    <button type="button" class="reset" id="reset">还原示例</button>
+  </div>
+  <div class="workspace">
+    <section class="panel" aria-label="模组列表">
+      <div class="pane-head">
+        <div class="tabs" aria-label="查看方式">
+          <button type="button" id="tree-tab" aria-pressed="true" aria-controls="tree-pane">优先级树</button>
+          <button type="button" id="file-tab" class="mono" aria-pressed="false" aria-controls="file-pane">modlist.txt</button>
+        </div>
+        <button type="button" id="new-group" class="primary"><span class="plus" aria-hidden="true">+</span>新建分隔符</button>
+      </div>
+      <div id="tree-pane">
+        <div class="row-base colheads"><span>模组 / 分隔符</span><span>优先级</span></div>
+        <div id="tree" aria-label="按优先级升序排列"></div>
+      </div>
+      <div id="file-pane" class="source-pane" hidden>
+        <h2>modlist.txt 预览</h2>
+        <p>按 MO2 的写入顺序，从高到低列出模组原名。加号表示启用，减号表示停用。</p>
+        <pre id="file-content"></pre>
+      </div>
+      <footer class="panel-foot"><span id="counts"></span><span id="tip">拖到行边缘可排序，拖到分隔符中央可放入。</span></footer>
+    </section>
+    <aside class="panel" aria-label="所选条目">
+      <div class="detail-head"><h2>条目属性</h2><span id="detail-type" class="type"></span></div>
+      <div id="details" class="detail-body"></div>
+    </aside>
+  </div>
+  <p id="status" class="live" role="status" aria-live="polite">示例改动仅在本页生效。</p>
+</main>
+<dialog id="editor" aria-labelledby="dialog-title">
+  <form id="dialog-form" class="dialog-inner">
+    <h2 id="dialog-title"></h2>
+    <div id="dialog-fields"></div>
+    <div class="dialog-actions">
+      <button type="button" id="dialog-cancel">取消</button>
+      <button type="submit" id="dialog-submit" class="primary">确定</button>
+    </div>
+  </form>
+</dialog>
+<script>
+"use strict";
+/* Each mod is one leaf. Group names are labels; stable node IDs carry identity. */
+const $ = (id) => document.getElementById(id);
+const rootId = "root";
+const sample = {
+  id:rootId, type:"group", name:"顶层", children:[
+    {id:"g-base",type:"group",name:"基础框架",children:[
+      {id:"m-addr",type:"mod",name:"Address Library for SKSE Plugins",alias:"",enabled:true},
+      {id:"m-papy",type:"mod",name:"PapyrusUtil SE",alias:"",enabled:true}
+    ]},
+    {id:"g-func",type:"group",name:"功能",children:[
+      {id:"g-talk",type:"group",name:"对话",children:[
+        {id:"m-talk",type:"mod",name:"Smart Talk",alias:"智能对话",enabled:true},
+        {id:"g-talk-patch",type:"group",name:"补丁",children:[
+          {id:"m-talk-patch",type:"mod",name:"Smart Talk - Patch",alias:"",enabled:false}
+        ]}
+      ]}
+    ]},
+    {id:"g-ui",type:"group",name:"界面",children:[
+      {id:"m-sky",type:"mod",name:"SkyUI",alias:"",enabled:true},
+      {id:"g-ui-patch",type:"group",name:"补丁",children:[
+        {id:"m-sky-patch",type:"mod",name:"SkyUI - Patch",alias:"",enabled:true}
+      ]}
+    ]}
+  ]
+};
+let root, selected, closed, serial, view;
+let nodes, parents, priority, order;
+let dragging = null;
+let dialogAction = null;
+
+function el(tag, cls, value) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (value !== undefined) node.textContent = value;
+  return node;
+}
+function command(label, action, cls="") {
+  const b = el("button",cls,label);
+  b.type = "button";
+  b.addEventListener("click",action);
+  return b;
+}
+function note(message) { $("status").textContent = message; }
+function displayName(node) {
+  return node.type === "mod" && node.alias ? node.alias + "(" + node.name + ")" : node.name;
+}
+function reindex() {
+  nodes = new Map(); parents = new Map(); order = [];
+  function visit(node,parent) {
+    nodes.set(node.id,node);
+    if (parent) parents.set(node.id,parent);
+    if (node.type === "mod") order.push(node);
+    else node.children.forEach(child => visit(child,node));
+  }
+  visit(root,null);
+  priority = new Map(order.map((mod,i) => [mod.id,i]));
+}
+function ancestors(id) {
+  const result = [];
+  for (let p=parents.get(id); p && p.id !== rootId; p=parents.get(p.id)) result.unshift(p);
+  return result;
+}
+function leafList(node) {
+  return node.type === "mod" ? [node] : node.children.flatMap(leafList);
+}
+function range(node) {
+  const list=leafList(node);
+  if (!list.length) return "—";
+  const a=priority.get(list[0].id), b=priority.get(list[list.length-1].id);
+  return a === b ? String(a) : a + "–" + b;
+}
+function showAncestors(id) { ancestors(id).forEach(g => closed.delete(g.id)); }
+function setView(next) {
+  view=next;
+  const isTree=view === "tree";
+  $("tree-pane").hidden=!isTree; $("file-pane").hidden=isTree;
+  $("tree-tab").setAttribute("aria-pressed",String(isTree)); $("file-tab").setAttribute("aria-pressed",String(!isTree));
+  $("tip").textContent=isTree ? "拖到行边缘可排序，拖到分隔符中央可放入。" : "虚拟分隔符与显示别名另行保存。";
+}
+function updateFile() {
+  const lines=order.slice().reverse().map(mod => (mod.enabled ? "+" : "-") + mod.name);
+  $("file-content").textContent=["# This file was automatically generated by Mod Organizer.",...lines].join("\n") + "\n";
+}
+function focusRow(id) {
+  const row=Array.from($("tree").children).find(item => item.dataset.id === id);
+  if (row) row.focus({preventScroll:true});
+}
+function select(id,focus=false) {
+  selected=id;
+  for (const row of $("tree").children) {
+    const active=row.dataset.id === id;
+    row.classList.toggle("selected",active);
+    row.setAttribute("aria-current",String(active));
+  }
+  renderDetails();
+  if (focus) focusRow(id);
+}
+function collapse(node) {
+  if (closed.has(node.id)) closed.delete(node.id);
+  else {
+    closed.add(node.id);
+    if (ancestors(selected).some(g=>g.id===node.id)) selected=node.id;
+  }
+  render(); focusRow(node.id);
+}
+function toggleMod(node,checked) {
+  node.enabled=checked; render(); focusRow(node.id);
+  note(displayName(node) + (checked ? " 已启用。" : " 已停用。"));
+}
+function buildRow(node,depth) {
+  const isGroup=node.type === "group";
+  const row=el("div","row-base tree-row " + node.type);
+  row.dataset.id=node.id; row.dataset.depth=String(depth); row.style.setProperty("--depth",depth);
+  row.tabIndex=0;
+  row.setAttribute("role","group"); row.setAttribute("aria-label",displayName(node) + "，优先级 " + range(node));
+  row.setAttribute("aria-current",String(selected === node.id));
+  if (selected === node.id) row.classList.add("selected");
+  if (!isGroup && !node.enabled) row.classList.add("disabled-mod");
+  const nameCell=el("div","row-name");
+  if (isGroup) {
+    const fold=command("",event=>{event.stopPropagation();collapse(node);},"twisty" + (closed.has(node.id) ? " closed" : ""));
+    fold.setAttribute("aria-label",(closed.has(node.id) ? "展开" : "折叠") + pathForPicker(node));
+    fold.setAttribute("aria-expanded",String(!closed.has(node.id)));
+    const icon=el("span","folder"); icon.setAttribute("aria-hidden","true");
+    nameCell.append(fold,icon);
+  } else {
+    const check=el("input");
+    check.type="checkbox"; check.checked=node.enabled; check.setAttribute("aria-label","启用 " + node.name);
+    check.addEventListener("click",event=>event.stopPropagation());
+    check.addEventListener("change",()=>{selected=node.id;toggleMod(node,check.checked);});
+    nameCell.append(check);
+  }
+  const name=el("span","node-text" + (isGroup ? "" : " mod-button"));
+  if (!isGroup && node.alias) name.append(document.createTextNode(node.alias),el("span","original","(" + node.name + ")"));
+  else name.textContent=node.name;
+  name.title=displayName(node); nameCell.append(name);
+  row.append(nameCell,el("span","prio",range(node)));
+  row.addEventListener("click",()=>select(node.id,true));
+  row.addEventListener("keydown",event=>{
+    if (event.target !== row) return;
+    const rows=Array.from($("tree").children), i=rows.indexOf(row);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next=rows[i+(event.key === "ArrowDown" ? 1 : -1)];
+      if (next) {select(next.dataset.id,true); next.scrollIntoView({block:"nearest"});}
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault(); selected=node.id;
+      if (isGroup) collapse(node); else if (event.key === " ") toggleMod(node,!node.enabled); else select(node.id,true);
+    } else if (isGroup && ((event.key === "ArrowLeft" && !closed.has(node.id)) || (event.key === "ArrowRight" && closed.has(node.id)))) {
+      event.preventDefault(); collapse(node);
+    }
+  });
+  return row;
+}
+function render() {
+  reindex();
+  const fragment=document.createDocumentFragment();
+  function visit(node,depth) {
+    fragment.append(buildRow(node,depth));
+    if (node.type==="group" && !closed.has(node.id)) node.children.forEach(child=>visit(child,depth+1));
+  }
+  root.children.forEach(node=>visit(node,0));
+  $("tree").replaceChildren(fragment);
+  $("counts").textContent=order.length + " 个模组 · " + (nodes.size-order.length-1) + " 个虚拟分隔符";
+  updateFile(); setView(view); renderDetails();
+}
+function fact(dl,label,value,cls="") {
+  const pair=el("div","fact"); pair.append(el("dt","",label),el("dd",cls,value)); dl.append(pair);
+}
+function lineLabel(text,id) {
+  const label=el("label","field",text); label.htmlFor=id; return label;
+}
+function renderDetails() {
+  const node=nodes.get(selected), isMod=node.type==="mod";
+  $("detail-type").textContent=isMod ? "模组" : "虚拟分隔符";
+  const body=$("details");
+  const head=el("h3","",node.name);
+  const dl=el("dl");
+  if (isMod) {
+    fact(dl,"目录","mods\\" + node.name,"mono");
+    fact(dl,"真实优先级",String(priority.get(node.id)),"mono");
+  } else {
+    fact(dl,"覆盖优先级",range(node),"mono");
+    fact(dl,"包含模组",String(leafList(node).length));
+  }
+  fact(dl,"上级分隔符",pathForPicker(parents.get(node.id)));
+  const form=el("form");
+  const field=el("input"); field.id="name-input"; field.type="text"; field.autocomplete="off"; field.value=isMod ? node.alias : node.name;
+  if (isMod) field.placeholder="留空显示原名";
+  if (!isMod) field.required=true;
+  form.append(lineLabel(isMod ? "显示别名" : "分隔符名称",field.id),field);
+  let preview;
+  if (isMod) {
+    const box=el("div","preview-name"); preview=el("output"); preview.setAttribute("for",field.id);
+    box.append(el("span","caption","列表显示"),preview); form.append(box);
+  }
+  const buttons=el("div","form-actions");
+  const save=el("button","primary",isMod ? "保存别名" : "保存名称"); save.type="submit"; buttons.append(save); form.append(buttons);
+  function sync() {
+    const value=field.value.trim();
+    if (preview) preview.textContent=value ? value + "(" + node.name + ")" : node.name;
+    save.disabled=isMod ? value===node.alias : !value || value===node.name;
+  }
+  field.addEventListener("input",sync); sync();
+  form.addEventListener("submit",event=>{
+    event.preventDefault(); if (save.disabled) return;
+    const value=field.value.trim();
+    if (isMod) node.alias=value; else node.name=value;
+    render();
+    note(isMod ? "列表显示已更新为 " + displayName(node) + "。" : "分隔符名称已更新为“" + value + "”。");
+  });
+  body.replaceChildren(head,dl,el("div","divider"),form,el("div","divider"),
+    command(isMod ? "移动模组…" : "移动整个分隔符…",()=>openPlacement("move"),"move-btn"));
+  if (!isMod) {
+    const actions=el("div","group-actions");
+    actions.append(command("添加子分隔符",()=>openPlacement("new"),"minor"),command("移除分隔符",openRemove,"minor"));
+    body.append(actions);
+  }
+}
+function option(select,value,text) {
+  const opt=el("option","",text); opt.value=value; select.append(opt);
+}
+function modalField(container,text,control) {
+  const field=el("div","modal-field");
+  field.append(lineLabel(text,control.id),control); container.append(field);
+}
+function showDialog(title,ok,contents,execute) {
+  $("dialog-title").textContent=title; $("dialog-submit").textContent=ok;
+  $("dialog-fields").replaceChildren(contents); dialogAction=execute;
+  $("editor").showModal();
+}
+function freshGroup(name,children) {
+  return {id:"new-group-" + (++serial),type:"group",name,children};
+}
+function pathForPicker(node) {
+  if (node.id===rootId) return "顶层";
+  return [...ancestors(node.id),node].map(part=>{
+    const siblings=parents.get(part.id).children;
+    const sameNames=siblings.filter(s=>s.type==="group" && s.name===part.name);
+    return sameNames.length>1 ? part.name + "〔" + (sameNames.indexOf(part)+1) + "〕" : part.name;
+  }).join(" / ");
+}
+function canPlace(moving,parent) {
+  return parent && parent.type==="group" && parent!==moving && !ancestors(parent.id).includes(moving);
+}
+function moveNode(node,parent,beforeId) {
+  if (!canPlace(node,parent) || beforeId===node.id) return false;
+  const oldParent=parents.get(node.id);
+  if (beforeId && !parent.children.some(c=>c.id===beforeId)) return false;
+  oldParent.children.splice(oldParent.children.indexOf(node),1);
+  const position=beforeId ? parent.children.findIndex(c=>c.id===beforeId) : parent.children.length;
+  parent.children.splice(position,0,node);
+  reindex(); selected=node.id; showAncestors(node.id); setView("tree"); render();
+  note("已移动“" + displayName(node) + "”。" + (node.type==="mod" ? "当前优先级为 " + range(node) + "。" : "当前覆盖优先级为 " + range(node) + "。"));
+  return true;
+}
+function openPlacement(mode) {
+  const node=nodes.get(selected), isNew=mode==="new";
+  const container=el("div");
+  let groupName;
+  if (isNew) {
+    groupName=el("input"); groupName.id="new-name"; groupName.type="text"; groupName.required=true; groupName.autocomplete="off";
+    groupName.placeholder="可与其他分隔符同名"; modalField(container,"分隔符名称",groupName);
+  } else container.append(el("p","help","移动“" + displayName(node) + "”" + (node.type==="group" ? "及其全部子项。" : "。")));
+  const parentPick=el("select"); parentPick.id="parent-pick";
+  const posPick=el("select"); posPick.id="position-pick";
+  for (const g of nodes.values()) if (g.type==="group" && (isNew || canPlace(node,g))) option(parentPick,g.id,pathForPicker(g));
+  const defaultParent=isNew && node.type==="group" ? node : parents.get(node.id);
+  parentPick.value=defaultParent.id;
+  modalField(container,"上级分隔符",parentPick); modalField(container,"插入位置",posPick);
+  const help=el("p","help"); container.append(help);
+  function followingMods(parent,index) {
+    let count=0;
+    while(index+count<parent.children.length && parent.children[index+count].type==="mod") count++;
+    return count;
+  }
+  function updateHelp() {
+    if (!isNew) {help.textContent="列表按新位置重新计算模组优先级。";return;}
+    const parent=nodes.get(parentPick.value), idx=posPick.value ? parent.children.findIndex(c=>c.id===posPick.value) : parent.children.length;
+    const count=followingMods(parent,idx);
+    help.textContent=count ? "从这里起的 " + count + " 个连续模组将归入新分隔符，原有优先级顺序照旧。" : "这里将建立空分隔符，之后可移入条目。";
+  }
+  function updatePositions(initial) {
+    const parent=nodes.get(parentPick.value); posPick.replaceChildren();
+    parent.children.forEach((child,i)=>{
+      if (isNew || child!==node) option(posPick,child.id,"第 " + (i+1) + " 项 · " + displayName(child) + " 之前");
+    });
+    option(posPick,"","末尾");
+    if (initial && isNew) {
+      const at=node.type==="group" ? parent.children[0] : node;
+      posPick.value=at ? at.id : "";
+    } else if (initial && !isNew) {
+      const next=parent.children[parent.children.indexOf(node)+1]; posPick.value=next ? next.id : "";
+    } else posPick.value="";
+    updateHelp();
+  }
+  parentPick.addEventListener("change",()=>updatePositions(false)); posPick.addEventListener("change",updateHelp);
+  updatePositions(true);
+  showDialog(isNew ? "新建虚拟分隔符" : "移动条目",isNew ? "创建" : "移动",container,()=>{
+    const parent=nodes.get(parentPick.value);
+    if (!isNew) {moveNode(node,parent,posPick.value);return true;}
+    const name=groupName.value.trim();
+    if (!name) {groupName.value="";groupName.reportValidity();return false;}
+    const idx=posPick.value ? parent.children.findIndex(c=>c.id===posPick.value) : parent.children.length;
+    const members=parent.children.splice(idx,followingMods(parent,idx));
+    const group=freshGroup(name,members);
+    parent.children.splice(idx,0,group); reindex(); selected=group.id; showAncestors(group.id); setView("tree"); render();
+    note("已创建分隔符“" + name + "”，包含 " + members.length + " 个模组。"); return true;
+  });
+}
+function openRemove() {
+  const node=nodes.get(selected);
+  showDialog("移除分隔符","移除",el("p","help","“" + node.name + "”下的条目将保留在原位置，提升一级。"),()=>{
+    const parent=parents.get(node.id), idx=parent.children.indexOf(node);
+    parent.children.splice(idx,1,...node.children); closed.delete(node.id);
+    selected=(node.children[0] || (parent.id!==rootId ? parent : root.children[0])).id;
+    render(); note("已移除分隔符“" + node.name + "”，模组顺序已保留。");return true;
+  });
+}
+function clearDrop() {
+  for (const item of $("tree").querySelectorAll(".drop-before,.drop-after,.drop-inside")) item.classList.remove("drop-before","drop-after","drop-inside");
+}
+function dropTarget(x,y) {
+  const row=document.elementFromPoint(x,y)?.closest(".tree-row");
+  if (!row || !dragging) return null;
+  const target=nodes.get(row.dataset.id), moving=nodes.get(dragging);
+  if (!target || !moving || target===moving) return null;
+  const box=row.getBoundingClientRect(), ratio=(y-box.top)/box.height;
+  const inside=target.type==="group" && ratio>=.26 && ratio<=.74;
+  const parent=inside ? target : parents.get(target.id);
+  if (!canPlace(moving,parent)) return null;
+  if (inside) return {row,parent,before:"",kind:"inside"};
+  const before=ratio<.5, i=parent.children.indexOf(target);
+  return {row,parent,before:before ? target.id : (parent.children[i+1]?.id || ""),kind:before ? "before" : "after"};
+}
+const tree=$("tree");
+let gesture=null, blockClick=false;
+function endGesture() {
+  if (!gesture) return;
+  const {row,pointer}=gesture;
+  gesture=null; dragging=null; row.classList.remove("dragging"); clearDrop();
+  if (tree.hasPointerCapture(pointer)) tree.releasePointerCapture(pointer);
+}
+tree.addEventListener("pointerdown",event=>{
+  if (event.button!==0 || event.pointerType==="touch" || event.target.closest("input,button")) return;
+  const row=event.target.closest(".tree-row");
+  if (row) gesture={row,pointer:event.pointerId,x:event.clientX,y:event.clientY};
+});
+document.addEventListener("pointermove",event=>{
+  if (!gesture || gesture.pointer!==event.pointerId) return;
+  if (!dragging) {
+    if (Math.hypot(event.clientX-gesture.x,event.clientY-gesture.y)<5) return;
+    dragging=gesture.row.dataset.id; gesture.row.classList.add("dragging"); tree.setPointerCapture(event.pointerId);
+  }
+  event.preventDefault();
+  const target=dropTarget(event.clientX,event.clientY);
+  clearDrop();
+  if (target) target.row.classList.add("drop-"+target.kind);
+});
+document.addEventListener("pointerup",event=>{
+  if (!gesture || gesture.pointer!==event.pointerId) return;
+  const moving=nodes.get(dragging), target=dragging && dropTarget(event.clientX,event.clientY);
+  endGesture();
+  if (!moving) return;
+  blockClick=true; setTimeout(()=>{blockClick=false;},0);
+  if (target) moveNode(moving,target.parent,target.before);
+});
+tree.addEventListener("click",event=>{
+  if (blockClick) {event.preventDefault();event.stopImmediatePropagation();}
+},true);
+document.addEventListener("pointercancel",endGesture);
+window.addEventListener("blur",endGesture);
+$("dialog-form").addEventListener("submit",event=>{
+  event.preventDefault(); if (dialogAction && dialogAction()!==false) $("editor").close();
+});
+$("dialog-cancel").addEventListener("click",()=>$("editor").close());
+$("editor").addEventListener("close",()=>{dialogAction=null;});
+$("tree-tab").addEventListener("click",()=>setView("tree"));
+$("file-tab").addEventListener("click",()=>setView("file"));
+$("new-group").addEventListener("click",()=>openPlacement("new"));
+function reset() {
+  root=JSON.parse(JSON.stringify(sample)); selected="m-talk"; closed=new Set(); serial=0; view="tree"; dragging=null;
+  render();note("示例改动仅在本页生效。");
+}
+$("reset").addEventListener("click",reset);
+reset();
+</script>
+</body>
+</html>
