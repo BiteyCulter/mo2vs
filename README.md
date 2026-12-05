@@ -1,37 +1,106 @@
-# MO2 虚拟分隔符与别名
+# MO2 虚拟分隔符与别名 · Virtual Separators and Aliases
 
-在 Mod Organizer 2 的原生左栏创建可嵌套、折叠、重名的虚拟分隔符。拖动分组时，组内 Mod 一起移动，MO2 的真实优先级随之更新。已在 Windows 上使用 MO2 2.5.2 和 Skyrim Special Edition 验证。
+[简体中文](#简体中文) · [English](#english) · [下载 / Download v1.3.2][zip] · [发行说明 / Release notes][release]
 
-## 安装与升级
+## 简体中文
 
-1. 从 [GitHub Releases](https://github.com/BiteyCulter/mo2vs/releases) 下载 `mo2vs-1.0.0.zip`。
-2. 关闭 MO2，把 ZIP 解压到 `ModOrganizer.exe` 所在目录。安装后的文件应为 `plugins/mo2_virtual_separators.py`。
-3. 升级时覆盖同名文件。若手头有改名的旧版副本，请移到 `plugins` 目录之外。重新启动 MO2，在左栏右键一个 Mod，打开「虚拟分隔符与别名」。
+在 Mod Organizer 2 的原生左栏，用虚拟分隔符组织 Mod。分隔符可以嵌套、折叠、留空或重名。拖动整组跨过其他 Mod 会更新真实优先级，组内顺序保持一致。已在 Windows、MO2 2.5.2 和 Skyrim Special Edition 上验证。
 
-插件使用 MO2 随附的 Python 和 PyQt6。MO2 2.5.2 的设置页会将此版本显示为 `1.0.0.0`。已有的虚拟分组会在当前配置档中继续加载。
+### 安装或升级
 
-## 常用操作
+1. 下载 [`mo2vs-1.3.2.zip`][zip]，关闭 MO2，将 ZIP 解压到 `ModOrganizer.exe` 所在目录。插件使用 MO2 自带的 Python 和 PyQt6。
+2. 确认文件位于 `plugins/mo2_virtual_separators.py`。升级时覆盖同名文件，将改过名字的旧副本移出 `plugins`，然后启动 MO2。已有配置档会继续加载原有分组。
+3. 点击 **工具 → 工具插件 → 虚拟分隔符与别名**，直接打开配色设置。MO2 2.5.2 设置页显示的版本号为 `1.3.2.0`。
 
-| 想做什么 | 操作 |
+### 使用左栏
+
+| 操作 | 做法 |
 | --- | --- |
-| 创建分组 | 左栏使用「无」分组并按优先级排序。连续选中同一层级的多个 Mod，右键新建虚拟分隔符，即可把选中项归入一组。 |
-| 移动整组 | 将标题拖到另一组标题中央可嵌套，拖到边缘可放在同级。拖到组外 Mod 行中央时，往上拖放到它上方，往下拖放到它下方。 |
-| 区分层级 | 右键标题，选择「设置第 N 级底色」。选中 Mod 时父组会高亮，折叠后仍可看到冲突或右栏插件来源标记。 |
-| 设置别名 | 右键普通 Mod 选择「设置模组别名」。显示格式为 `别名(原名)`，文件夹继续使用原名。 |
-| 导入原版分隔符 | 右键 Mod →「虚拟分隔符与别名」→「一键导入本配置档的原版分隔符」。原目录、颜色、启用状态和排序都会保留。 |
+| 新建分组 | 将左栏分组设为「无」，按优先级排序。连续选中同一级的 Mod，右键 **所有模组 → 新建虚拟分隔符…**。单选一个 Mod 时，从该项起直到下一个同级分隔符之前的连续 Mod 会一起归入新组。 |
+| 移动或嵌套 | 把组标题拖到另一个标题中央可嵌套，拖到上下边缘可插入同级。拖到组外 Mod 行中央时，向上拖放到该行上方，向下拖放到下方。 |
+| 设置别名 | 单选普通 Mod，按 **Shift+F2**，或在右键一级菜单的「重命名模组」下方选「设置模组别名…」。显示格式为 `别名(原名)`，文件夹保留原名。**F2** 仍可原生重命名。 |
+| 移除分隔符 | 右键标题选「移除分隔符」，或按 **Delete**。默认的「保留内容」会按原顺序将直接子项提升一级。**Esc** 可取消。 |
 
-每个配置档使用各自的 `virtual-separators.json` 保存分组。导入前的布局、Mod 清单及原版分隔符元数据保存在该配置档的 `virtual-separators-backups` 目录。关闭 MO2 后，将相应备份中的 `virtual-separators.json` 复制回配置档，即可恢复导入前的布局。
+**「卸载组内 Mod」会从磁盘删除整个子树中可卸载的 Mod，包括已停用项，并影响所有共用该 `mods` 目录的配置档。** 确认框的详情列出将卸载和保留的条目。
 
-## 开发验证
+### 配色与高亮
 
-在可导入 `PyQt6.QtTest` 和 `PyQt6.QtDesigner` 的 Python 环境中，从项目根目录执行控件回归测试。
+在配色设置中可分别编辑「层级底色」和「彩虹高亮」。彩虹默认关闭。开启后，虚拟和原版分隔符会持续着色；悬停或选中时颜色加强，指向标题不会误亮下方第一个 Mod。折叠后仍能看到成员冲突或右栏插件来源的标记。
+
+- **横向**按同一父组下的分隔符顺序轮色，普通 Mod 不占色位。
+- **纵向**按嵌套深度轮色，同级同色。
+- **横纵同时**每经过一个同级分隔符或进入一层子组，色序都推进一格。折叠、筛选和倒序查看都会保留色位。
+
+可以增删、编辑和排列颜色。「导出方案」将当前草稿保存为 UTF-8 JSON；「导入方案」先预览，再点「确定」应用到同一 MO2 实例的所有配置档。v2 方案包含层级底色、高亮开关、排列方式和色序；旧版 v1 方案只更新层级底色。
+
+### 原版分隔符与备份
+
+原版分隔符可以继续使用。要迁移当前配置档，右键 Mod → **所有模组 → 一键导入本配置档的原版分隔符**。导入保留原目录、颜色、启用状态和真实优先级。使用优先级排序时，导入按当前升序或降序划分成员，筛选隐藏的成员也会包含在内。
+
+每个配置档的分组保存在 `virtual-separators.json`。导入前，插件在当前配置档的 `virtual-separators-backups` 下备份布局、已有的 `modlist.txt` 和分隔符元数据。要恢复导入前的分组，关闭 MO2，把相应备份中的 `virtual-separators.json` 复制回该配置档。
+
+## English
+
+Organize mods in Mod Organizer 2’s native left pane with virtual separators. Groups can be nested, collapsed, empty, or share a name. Dragging a group past other mods changes the actual MO2 priorities and preserves the order within the group. Tested on Windows with MO2 2.5.2 and Skyrim Special Edition.
+
+### Install or upgrade
+
+1. Download [`mo2vs-1.3.2.zip`][zip], close MO2, and extract the ZIP beside `ModOrganizer.exe`. The plugin uses the Python and PyQt6 bundled with MO2.
+2. Check that the installed file is `plugins/mo2_virtual_separators.py`. To upgrade, replace that file, move any renamed older copies out of `plugins`, and restart MO2. Existing profiles keep their layouts.
+3. Choose **Tools → Tool Plugins → 虚拟分隔符与别名** to open color settings directly. MO2 2.5.2 displays the version as `1.3.2.0`. The plugin’s own commands are labeled in Chinese; the labels below match the UI.
+
+### Use the left pane
+
+| Task | How |
+| --- | --- |
+| Create a group | Turn off left-pane grouping and sort by priority. Select consecutive mods at the same level, then right-click **All Mods → 新建虚拟分隔符…**. Selecting a single mod groups it with the following mods up to the next separator at that level. |
+| Move or nest | Drop a heading on the center of another heading to nest it, or on its upper or lower edge to place it at the same level. Drop on the center of a mod outside the group to land above it when dragging up or below it when dragging down. |
+| Set an alias | Select one ordinary mod and press **Shift+F2**, or choose **设置模组别名…** directly below **Rename Mod…** in the context menu. The label becomes `Alias(Original Name)`; the folder keeps its original name. **F2** still performs a native rename. |
+| Remove a separator | Right-click its heading and choose **移除分隔符**, or press **Delete**. The default, **保留内容** (keep contents), promotes direct children by one level in their existing order. Press **Esc** to cancel. |
+
+**卸载组内 Mod (uninstall group mods) deletes eligible mods in the entire subtree from disk, including disabled mods. This affects every profile sharing that `mods` directory.** Expand the confirmation details to see which items will be removed or kept.
+
+### Colors and highlights
+
+The settings window has tabs for level backgrounds (**层级底色**) and rainbow highlights (**彩虹高亮**). Rainbow mode starts off. When enabled, virtual and native separators stay colored, with stronger emphasis on hover or selection. Hovering a heading leaves the first mod below it in its normal state. Collapsed headings can still show conflict and plugin-origin markers.
+
+- **Horizontal** cycles through sibling separators. Ordinary mods do not consume a color.
+- **Vertical** cycles by nesting depth. All separators at one depth share a color.
+- **Combined** advances one color for each sibling step or nesting level. Folding, filtering, and reversing the view preserve color assignments.
+
+Add, edit, remove, or reorder colors. **导出方案** exports the current draft as UTF-8 JSON. **导入方案** previews a file; click **确定** to apply it across the MO2 instance. A v2 palette includes level colors, the highlight switch, direction, and color sequence. Importing a v1 palette changes only the level colors.
+
+### Native separators and backups
+
+You can keep using native separators or import them for the current profile through **All Mods → 一键导入本配置档的原版分隔符**. Import preserves directories, colors, enabled states, and actual priorities. In priority view, group membership follows the active ascending or descending direction and includes mods hidden by filters.
+
+Each profile stores its layout in `virtual-separators.json`. Before import, the plugin backs up the layout, the existing `modlist.txt`, and separator metadata under that profile’s `virtual-separators-backups` directory. To restore the pre-import grouping, close MO2 and copy the backed-up `virtual-separators.json` back into the profile.
+
+## 配色示例 / Example palette
+
+```json
+{
+  "format": "mo2vs.palette",
+  "version": 2,
+  "levels": { "1": "#405674", "2": "#365e54" },
+  "highlight": {
+    "enabled": true,
+    "mode": "both",
+    "colors": ["#ad474b", "#498463", "#486caa"]
+  }
+}
+```
+
+## 开发验证 / Development checks
+
+在项目根目录运行。控件测试需要可导入 `PyQt6.QtTest` 和 `PyQt6.QtDesigner` 的 Python 环境。实机脚本会创建临时 MO2 副本及独立配置档，请将示例路径换成已配置 Skyrim Special Edition 的 MO2 安装目录。
+
+Run from the repository root. The widget tests require a Python environment with `PyQt6.QtTest` and `PyQt6.QtDesigner`. The Windows acceptance script creates a temporary MO2 installation and isolated profiles. Replace the example path with an MO2 installation configured for Skyrim Special Edition.
 
 ```powershell
 python -m unittest review.test_mo2_plugin review.test_native -v
-```
-
-Windows 实机验收脚本会创建临时 MO2 副本和专用配置档，验证拖放、冲突高亮、原版分隔符迁移、重启及停用。将下方路径替换为已配置 Skyrim Special Edition 的 MO2 安装目录。
-
-```powershell
 python -B review/run_mo2_acceptance.py 'C:\path\to\ModOrganizer'
 ```
+
+[zip]: https://github.com/BiteyCulter/mo2vs/releases/download/v1.3.2/mo2vs-1.3.2.zip
+[release]: https://github.com/BiteyCulter/mo2vs/releases/tag/v1.3.2

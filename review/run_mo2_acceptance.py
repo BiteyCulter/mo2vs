@@ -54,9 +54,11 @@ def prepare(installed):
         "check_for_updates=false\nlog_level=0\ncollapsible_separators_asc=true\ncollapsible_separators_dsc=true\n",
         encoding="utf-8",
     )
-    native_tail = [EXISTING_SEPARATOR, "Native member", "Empty_separator"]
+    native_tail = ["Removal A", "Removal B", EXISTING_SEPARATOR, "Native member", "Empty_separator"]
     for name in [*MODS, *native_tail]:
         (instance / "mods" / name).mkdir(parents=True)
+    for name in ("Removal A", "Removal B"):
+        (instance / "mods" / name / "fixture.txt").write_text("Disposable acceptance mod")
     (instance / "mods" / EXISTING_SEPARATOR / "meta.ini").write_text("[General]\ncolor=#356b76\n")
     for name in ("Smart Talk", "Patch A"):
         shared = instance / "mods" / name / "meshes" / "mo2vs-fixture.txt"
@@ -81,7 +83,7 @@ def prepare(installed):
             (target / name).write_text("[General]\n")
         (target / "modlist.txt").write_text(
             "".join(
-                ("-" if name == "Other" or name.endswith("_separator") else "+") + name + "\n"
+                ("-" if name in ("Other", "Removal B") or name.endswith("_separator") else "+") + name + "\n"
                 for name in reversed([*MODS, *native_tail])
             )
         )
@@ -137,6 +139,8 @@ def run(base, phase):
     lines = (profile / "modlist.txt").read_text(encoding="utf-8-sig").splitlines()
     stored = [entry for entry in reversed(lines) if entry[1:] in MODS]
     expected = ["+Dialogue UI", "+Smart Talk", "-Other", "+Patch A", "+Patch B"]
+    if phase == "menus":
+        expected = ["+Dialogue UI", "+Smart Talk", "+Patch A", "+Patch B", "-Other"]
     if stored != expected:
         raise RuntimeError(f"{phase}: unexpected priorities or enabled states on disk: {stored}")
     log = (host / "logs/mo_interface.log").read_text(encoding="utf-8-sig", errors="replace")

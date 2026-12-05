@@ -191,13 +191,16 @@ class Dialogs(unittest.TestCase):
         QTest.mouseClick(self.view.viewport(),Qt.MouseButton.LeftButton,pos=r.center())
         self.assertEqual(source_idx.data(Qt.ItemDataRole.CheckStateRole),Qt.CheckState.Checked.value)
         menu=ModListContextMenu(self.view)
+        rename=menu.addAction("Rename Mod...")
         native_action=menu.addAction("Native mod information")
         menu.popup(self.view.mapToGlobal(pt));app.processEvents()
-        self.assertIn(native_action,menu.actions())
-        self.assertTrue(menu.findChild(QtWidgets.QMenu,"virtualSeparatorActions"))
+        alias = menu.findChild(QtGui.QAction, "virtualModAlias")
+        self.assertEqual(menu.actions(), [rename, alias, native_action])
+        self.assertIsNone(menu.findChild(QtWidgets.QMenu, "virtualSeparatorActions"))
+        self.assertEqual(alias.shortcut(), QtGui.QKeySequence("Shift+F2"))
         menu.close()
         with patch.object(QtWidgets.QInputDialog,"getText",return_value=("智能对话",True)):
-            self.assertTrue(self.plugin.action("name",["m:Smart Talk"]))
+            alias.trigger()
         self.view.viewport().repaint()
         self.assertEqual(self.plugin.alias("Smart Talk"),"智能对话")
         self.assertEqual(source_idx.data(Qt.ItemDataRole.EditRole),"Smart Talk")
@@ -276,21 +279,188 @@ class Dialogs(unittest.TestCase):
             QtCore.QEvent.Type.MouseMove, QtCore.QPointF(pos),
             QtCore.QPointF(self.view.viewport().mapToGlobal(pos)),
             Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
-        self.assertNotEqual(color("g:patch"), second)
+        self.assertEqual(color("g:patch"), second)
         app.sendEvent(self.view.viewport(), QtCore.QEvent(QtCore.QEvent.Type.Leave))
         self.assertEqual(color("g:patch"), second)
         QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton, pos=self.pt("g:patch"))
-        self.assertEqual(color("g:patch"), self.view.palette().highlight().color().name())
+        self.assertEqual(color("g:patch"), second)
         QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton, pos=self.pt("m:Patch B"))
         self.assertEqual(self.ui.selected_parents, {"g:dialog", "g:patch", third})
         self.view.selectionModel().clear()
         with patch.object(QtWidgets.QColorDialog, "getColor", return_value=QtGui.QColor("#713754")):
             self.assertTrue(self.plugin.action("level_color", ["g:patch"]))
         self.assertEqual(color("g:patch"), "#713754")
-        self.plugin.level_colors.clear()
+        self.plugin.load_palette()
         self.assertEqual(self.plugin.level_color(1), "#713754")
         self.plugin.action("reset_level_color", ["g:patch"])
         self.assertEqual(color("g:patch"), second)
+
+    def test_hover_over_virtual_bands_does_not_hover_the_native_body(self):
+        inner = p.Section("综合修复", "inner", self.mods.names[:2])
+        outer = p.Section("修复", "outer", [p.Section("引擎修复", "mid", [inner])])
+        self.view.setStyleSheet("QTreeView::item:hover { background: #d14870; }")
+        self.plugin.apply(p.Section(children=[outer, *self.mods.names[2:], p.Section("空组", "empty")]))
+        self.view.selectionModel().clear()
+        vp = self.view.viewport()
+
+        def hover(key, x=140):
+            pos = self.pt(key, x=x)
+            local, screen = QtCore.QPointF(pos), QtCore.QPointF(vp.mapToGlobal(pos))
+            app.sendEvent(vp, QtGui.QMouseEvent(QtCore.QEvent.Type.MouseMove, local, screen,
+                          Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+            app.sendEvent(vp, QtGui.QHoverEvent(QtCore.QEvent.Type.HoverMove, local, screen, local))
+
+        def body_colors(key):
+            r = self.ui.rect(key)
+            img = vp.grab().toImage()
+            scale = img.devicePixelRatio()
+            return [img.pixelColor(round(x * scale), round(r.center().y() * scale)).name()
+                    for x in (225, self.view.header().sectionViewportPosition(9) + 10)]
+
+        for member, headings in [("m:Dialogue UI", ["g:outer", "g:mid", "g:inner"]),
+                                 ("m:Other", ["g:empty"])]:
+            for enabled in (True, False):
+                self.plugin.save_palette({}, p.Rainbow(enabled))
+                app.sendEvent(vp, QtCore.QEvent(QtCore.QEvent.Type.Leave))
+                plain = body_colors(member)
+                hover(member)
+                self.assertNotEqual(body_colors(member), plain)
+                for key in headings:
+                    for x in (8, 140):
+                        hover(key, x)
+                        self.assertEqual(self.ui.hover_group, key)
+                        self.assertEqual(body_colors(member), plain, (member, key, x))
+                hover(member)
+                self.assertNotEqual(body_colors(member), plain)
+        self.assertFalse(self.view.selectionModel().hasSelection())
+        member = "m:Dialogue UI"
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, pos=self.pt(member))
+        app.sendEvent(vp, QtCore.QEvent(QtCore.QEvent.Type.Leave))
+        selected = body_colors(member)
+        hover("g:inner")
+        self.assertEqual(self.ui.selected(), [member])
+        self.assertEqual(body_colors(member), selected)
+
+    def test_settings_draft_files_and_legacy_colors(self):
+        self.host.setPersistent(p.PLUGIN, "levelColor0", "#345678", True)
+        self.host.setPersistent(p.PLUGIN, "levelColor17", "#765432", True)
+        self.plugin.load_palette()
+        out = self.path / "palette.json"
+        dialog = p.PaletteDialog(self.plugin)
+        self.assertEqual(dialog.colors, {0: "#345678", 17: "#765432"})
+        with patch.object(QtWidgets.QColorDialog, "getColor", return_value=QtGui.QColor("#aa776655")):
+            dialog.edit_button.click()
+        self.assertEqual(self.plugin.level_color(0), "#345678")
+        with patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(out), "")):
+            dialog.export_button.click()
+        self.assertEqual(p.read_palette(out.read_text("utf-8")),
+                         ({0: "#aa776655", 17: "#765432"}, p.Rainbow()))
+        dialog.reject()
+        self.assertEqual(self.plugin.palette_snapshot(), {0: "#345678", 17: "#765432"})
+        out.write_text(p.palette_text({2: "#112233"}), encoding="utf-8-sig")
+        dialog = p.PaletteDialog(self.plugin)
+        with patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(out), "")):
+            dialog.import_button.click()
+        self.assertEqual(dialog.colors, {2: "#112233"})
+        self.assertEqual(self.plugin.level_color(17), "#765432")
+        dialog.accept()
+        self.plugin.load_palette()
+        self.assertEqual(self.plugin.palette_snapshot(), {2: "#112233"})
+        self.assertEqual(self.plugin.level_color(17), "")
+        self.assertFalse(self.P.exists())
+
+    def test_rainbow_band_sequence_and_interactions(self):
+        g = p.Section
+        order = self.mods.names.copy()
+        tree = g(children=[g("同名", "a", [g("子", "a1", [order[0]]), order[1], g("子", "a2")]),
+                           order[2], g("同名", "b", [g("子", "b1", [g("孙", "b11", order[3:])])])])
+        self.plugin.apply(tree)
+        raw = self.P.read_bytes()
+        self.view.selectionModel().clear()
+        self.ui.update_hover()
+        stops = ("#813232", "#28674d", "#394e8d")
+        keys = ["g:a", "g:a1", "g:a2", "g:b", "g:b1", "g:b11"]
+        def pixel(key):
+            r = self.ui.rect(key)
+            return self.ui.overlay.grab().toImage().pixelColor(r.right()-12, r.center().y()).name()
+        for mode, positions in [("horizontal", [0, 0, 1, 1, 0, 0]),
+                                ("vertical", [0, 1, 1, 0, 1, 2]),
+                                ("both", [0, 1, 2, 1, 2, 0])]:
+            self.plugin.save_palette({}, p.Rainbow(True, mode, stops))
+            self.assertEqual([pixel(k) for k in keys], [stops[i] for i in positions])
+        self.ui.toggle("g:a")
+        self.ui.update_hover()
+        self.assertEqual(pixel("g:b1"), stops[2])
+        self.proxy.setFilterFixedString("Other")
+        QTest.qWait(100)
+        self.ui.update_hover()
+        self.assertEqual(pixel("g:b1"), stops[2])
+        self.proxy.setFilterFixedString("")
+        self.view.sortByColumn(9, Qt.SortOrder.DescendingOrder)
+        QTest.qWait(100)
+        self.ui.update_hover()
+        self.assertEqual(pixel("g:b1"), stops[2])
+        self.ui.update_hover(self.pt("g:b1"))
+        hovered = pixel("g:b1")
+        self.assertNotEqual(hovered, stops[2])
+        self.ui.choose_group("g:b1")
+        self.assertNotIn(pixel("g:b1"), (stops[2], hovered))
+        self.assertNotEqual(pixel("g:b"), stops[1])
+        self.assertEqual(self.P.read_bytes(), raw)
+        self.assertEqual(self.mods.moves, [])
+        self.plugin.move(["g:b"], "g:a", "before")
+        self.assertEqual(self.ui.color_positions["g:b"], (0, 0, 0))
+        self.assertEqual(self.ui.color_positions["g:b11"], (2, 0, 2))
+
+    def test_rainbow_editor_and_legacy_import(self):
+        old = p.Rainbow(True, "horizontal", ("#112233", "#445566"))
+        self.plugin.save_palette({}, old)
+        dialog = p.PaletteDialog(self.plugin)
+        panel = dialog.rainbow
+        panel.mode.setCurrentIndex(panel.mode.findData("both"))
+        with patch.object(QtWidgets.QColorDialog, "getColor", return_value=QtGui.QColor("#778899")):
+            panel.add_color()
+        panel.move_color(1)
+        self.assertEqual(panel.value().colors, ("#112233", "#445566", "#778899"))
+        panel.remove_color()
+        panel.remove_color()
+        panel.remove_color()
+        self.assertEqual(panel.value().colors, ("#112233",))
+        with patch.object(QtWidgets.QColorDialog, "getColor", return_value=QtGui.QColor("#80556677")):
+            panel.edit_color()
+        draft = panel.value()
+        self.assertEqual(draft.colors, ("#80556677",))
+        path = self.path / "legacy.json"
+        path.write_text(p.palette_text({0: "#123456"}), encoding="utf-8")
+        with patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            dialog.import_file()
+            self.assertEqual(panel.value(), draft)
+            path.write_text(p.palette_text({}, old).replace('"horizontal"', '"bad"'), encoding="utf-8")
+            with patch.object(QtWidgets.QMessageBox, "warning") as warn:
+                dialog.import_file()
+                warn.assert_called_once()
+            self.assertEqual((dialog.colors, panel.value()), ({0: "#123456"}, draft))
+        dialog.reject()
+        self.assertEqual((self.plugin.palette_snapshot(), self.plugin.highlight), ({}, old))
+
+    def test_palette_invalid_files_and_cancel(self):
+        dialog = p.PaletteDialog(self.plugin)
+        dialog.colors[0] = "#123456"
+        path = self.path / "bad.json"
+        path.write_text('{"version": 3, "children": []}', encoding="utf-8")
+        with patch.object(QtWidgets.QMessageBox, "warning") as warn:
+            with patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.import_file()
+            warn.assert_called_once()
+            with patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(self.path), "")):
+                dialog.export_file()
+            self.assertEqual(warn.call_count, 2)
+            with patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=("", "")):
+                dialog.import_file()
+            self.assertEqual(warn.call_count, 2)
+        self.assertEqual(dialog.colors, {0: "#123456"})
+        dialog.reject()
+        self.assertEqual(self.plugin.palette_snapshot(), {})
 
     def test_import_from_stock_profile_and_remove_virtual_group(self):
         self.mods.getMod("Patch A").isSeparator = lambda: True
@@ -310,7 +480,8 @@ class Dialogs(unittest.TestCase):
         self.assertEqual((backup / "modlist.txt").read_bytes(), raw)
         self.assertEqual((backup / "separators/Patch A/meta.ini").read_bytes(), (original_dir / "meta.ini").read_bytes())
         self.assertEqual(p.read_tree((backup / p.LAYOUT_FILE).read_bytes()).children, self.mods.names)
-        self.assertTrue(self.plugin.action("remove", [key]))
+        with patch.object(self.plugin, "removal_choice", return_value="keep"):
+            self.assertTrue(self.plugin.action("remove", [key]))
         self.assertEqual(self.plugin.root.children, self.mods.names)
         self.assertEqual(self.mods.moves, [])
         self.assertEqual((self.path / "modlist.txt").read_bytes(), raw)
@@ -330,6 +501,90 @@ class Dialogs(unittest.TestCase):
         app.processEvents()
         self.assertIs(self.view.model(),self.proxy)
         self.assertEqual(self.window.findChildren(QtWidgets.QTreeView),[self.view])
+
+    def test_remove_dialog_delete_key_and_escape(self):
+        self.setup_groups()
+        self.ui.choose_group("g:dialog")
+        raw = self.P.read_bytes()
+        seen = []
+        def cancel_popup():
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            seen.append((dialog.windowTitle(), dialog.defaultButton().text(), dialog.detailedText(),
+                         dialog.informativeText()))
+            QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        QtCore.QTimer.singleShot(0, cancel_popup)
+        QTest.keyClick(self.view, Qt.Key.Key_Delete)
+        self.assertEqual(seen[0][:2], ("移除分隔符", "保留内容"))
+        self.assertIn("Smart Talk", seen[0][2])
+        self.assertIn("其他配置档", seen[0][3])
+        self.assertEqual(self.P.read_bytes(), raw)
+        self.assertEqual(self.ui.selected(), ["g:dialog"])
+
+    def test_group_uninstall_respects_protected_items_and_partial_failure(self):
+        self.setup_groups()
+        self.plugin.move(["g:patch"], "g:dialog", "inside")
+        self.mods.getMod("Smart Talk").isForeign = lambda: True
+        self.mods.getMod("Patch A").active = False
+        calls = []
+        def remove(mod):
+            calls.append(mod.name)
+            if mod.name == "Patch B" and len(calls) == 3:
+                return False
+            self.mods.names.remove(mod.name)
+            del self.mods.mods[mod.name]
+            return True
+        with patch.object(self.plugin, "removal_choice", return_value="discard") as choose, \
+             patch.object(self.mods, "removeMod", side_effect=remove, create=True), \
+             patch.object(self.host, "refresh"):
+            self.assertFalse(self.plugin.action("remove", ["g:dialog"]))
+            self.assertEqual(choose.call_args.args[1:], (["Dialogue UI", "Patch A", "Patch B"], ["Smart Talk"]))
+            self.assertIn("2/3", self.plugin.last_error)
+            self.plugin.refresh()
+            partial = p.read_tree(self.P.read_bytes())
+            self.assertEqual(p.locate(partial, "g:patch")[2].children, ["Patch B"])
+            self.assertEqual(list(p.leaves(partial)), ["Smart Talk", "Patch B", "Other"])
+            self.assertTrue(self.plugin.action("remove", ["g:dialog"]))
+        self.assertEqual(self.mods.names, ["Smart Talk", "Other"])
+        self.assertEqual(p.read_tree(self.P.read_bytes()).children, self.mods.names)
+        self.assertEqual(calls, ["Dialogue UI", "Patch A", "Patch B", "Patch B"])
+
+    def test_group_uninstall_rechecks_dialog_and_lock(self):
+        self.setup_groups()
+        raw = self.P.read_bytes()
+        def switch_profile(*args):
+            self.host.path = self.path / "another-profile"
+            return "discard"
+        with patch.object(self.mods, "removeMod", create=True) as uninstall:
+            with patch.object(self.plugin, "removal_choice", side_effect=switch_profile):
+                self.assertFalse(self.plugin.action("remove", ["g:dialog"]))
+            self.host.path = self.path
+            with patch.object(self.plugin, "removal_choice", return_value="discard"):
+                lock = QtCore.QLockFile(str(self.P)+".lock")
+                self.assertTrue(lock.tryLock(0))
+                try:
+                    self.assertFalse(self.plugin.action("remove", ["g:dialog"]))
+                finally:
+                    lock.unlock()
+            uninstall.assert_not_called()
+        self.assertEqual(self.P.read_bytes(), raw)
+
+    def test_keep_preserves_nested_group_and_empty_discard_preserves_mods(self):
+        self.setup_groups()
+        self.plugin.move(["g:patch"], "g:dialog", "inside")
+        initial = list(self.mods.names)
+        with patch.object(self.mods, "removeMod", create=True) as uninstall:
+            with patch.object(self.plugin, "removal_choice", return_value="keep"):
+                self.assertTrue(self.plugin.action("remove", ["g:dialog"]))
+            self.assertEqual([p.key_for(n) for n in self.plugin.root.children],
+                             ["m:Dialogue UI", "m:Smart Talk", "g:patch", "m:Other"])
+            self.assertEqual(p.locate(self.plugin.root, "g:patch")[2].children, ["Patch A", "Patch B"])
+            with patch.object(QtWidgets.QInputDialog, "getText", return_value=("空组", True)):
+                self.assertTrue(self.plugin.action("child", ["g:patch"]))
+            empty = self.ui.group_selection
+            with patch.object(self.plugin, "removal_choice", return_value="discard"):
+                self.assertTrue(self.plugin.action("remove", [empty]))
+            uninstall.assert_not_called()
+        self.assertEqual(list(p.leaves(p.read_tree(self.P.read_bytes()))), initial)
 
     def test_native_selection_after_heading(self):
         self.setup_groups()
@@ -495,6 +750,68 @@ class Dialogs(unittest.TestCase):
         self.assertEqual(self.view.header().sortIndicatorSection(),9)
         self.assertEqual(self.mods.moves,[])
         self.assertEqual(set(self.path.iterdir()),{self.P})
+
+    def test_alias_shortcut_uses_single_mod_in_any_sort(self):
+        self.setup_groups()
+        self.window.activateWindow()
+        self.view.setFocus()
+        QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton, pos=self.pt("m:Smart Talk"))
+        with patch.object(self.plugin, "action") as action:
+            QTest.keyClick(self.view, Qt.Key.Key_F2, Qt.KeyboardModifier.ShiftModifier)
+            action.assert_called_once_with("name", ["m:Smart Talk"])
+            action.reset_mock()
+            self.ui.choose_group("g:dialog")
+            QTest.keyClick(self.view, Qt.Key.Key_F2, Qt.KeyboardModifier.ShiftModifier)
+            action.assert_not_called()
+            for name in ("Patch A", "Patch B"):
+                QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton,
+                                 Qt.KeyboardModifier.ControlModifier, pos=self.pt("m:" + name))
+            QTest.keyClick(self.view, Qt.Key.Key_F2, Qt.KeyboardModifier.ShiftModifier)
+            action.assert_not_called()
+            self.view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+            QTest.qWait(90)
+            idx = self.proxy.match(self.proxy.index(0, 0), Qt.ItemDataRole.DisplayRole, "Smart Talk")[0]
+            QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton, pos=self.view.visualRect(idx).center())
+            self.assertEqual(self.ui.selected(), ["m:Smart Talk"])
+            self.assertTrue(self.view.hasFocus())
+            QTest.keyClick(self.view, Qt.Key.Key_F2, Qt.KeyboardModifier.ShiftModifier)
+            action.assert_called_once_with("name", ["m:Smart Talk"])
+            action.reset_mock()
+            with patch.object(self.mods.getMod("Smart Talk"), "isForeign", return_value=True):
+                QTest.keyClick(self.view, Qt.Key.Key_F2, Qt.KeyboardModifier.ShiftModifier)
+                action.assert_not_called()
+            QTest.keyClick(self.view, Qt.Key.Key_F2)
+            action.assert_not_called()
+            editor = self.view.viewport().findChild(QtWidgets.QLineEdit)
+            self.assertIsNotNone(editor)
+            QTest.keyClick(editor, Qt.Key.Key_F2, Qt.KeyboardModifier.ShiftModifier)
+            action.assert_not_called()
+
+    def test_tool_entry_opens_settings_without_selection_or_layout(self):
+        self.plugin.valid = False
+        with patch.object(self.plugin, "open_palette") as settings, patch.object(self.plugin, "menu") as menu:
+            self.plugin.display()
+            settings.assert_called_once_with()
+            menu.assert_not_called()
+
+    def test_alias_menu_uses_clicked_mod_and_skips_ineligible_rows(self):
+        self.setup_groups()
+        self.ui.choose_group("g:dialog")
+        for keys in (["m:Patch B"], ["g:dialog"], ["m:Patch A", "m:Patch B"], ["m:Overwrite"]):
+            self.ui.context_keys = keys
+            menu = ModListContextMenu(self.view)
+            menu.addAction("Rename Mod...")
+            menu.popup(self.view.mapToGlobal(self.pt("m:Patch B")))
+            app.processEvents()
+            alias = menu.findChild(QtGui.QAction, "virtualModAlias")
+            menu.close()
+            if keys == ["m:Patch B"]:
+                self.assertIsNotNone(alias)
+                with patch.object(QtWidgets.QInputDialog, "getText", return_value=("右键目标", True)):
+                    alias.trigger()
+                self.assertEqual(self.plugin.alias("Patch B"), "右键目标")
+            else:
+                self.assertIsNone(alias)
 
 
 class CppOwned(Dialogs):

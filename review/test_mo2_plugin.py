@@ -90,6 +90,34 @@ class Organizer:
     def onPluginDisabled(self,name,fn):self.callbacks["disable"]=fn
 
 class Core(unittest.TestCase):
+    def test_palette_format(self):
+        colors = {11: "#80224488", 1: "#123456"}
+        data = json.loads(p.palette_text(colors))
+        self.assertEqual(list(data["levels"]), ["2", "12"])
+        self.assertEqual(p.read_palette(p.palette_text(colors)), (colors, None))
+        for invalid in ({"0": "#123456"}, {"02": "#123456"}, {"1": "red"},
+                        {"1": "#12"}, {"1": 123456}, {"2147483648": "#123456"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                p.read_palette(json.dumps({**data, "levels": invalid}))
+        for invalid in ({**data, "version": True}, {**data, "version": 2}, {"children": []}, []):
+            with self.assertRaises(ValueError):
+                p.read_palette(json.dumps(invalid))
+        with self.assertRaises(ValueError):
+            p.read_palette('{"format":"mo2vs.palette","version":1,"levels":{"1":"#111111","1":"#222222"}}')
+
+    def test_rainbow_format_roundtrip_and_rejects_incomplete_schemes(self):
+        stops = ("#80224488", "#bb8855")
+        for enabled in (True, False):
+            for mode in ("horizontal", "vertical", "both"):
+                value = p.Rainbow(enabled, mode, stops)
+                self.assertEqual(p.read_palette(p.palette_text({2: "#123456"}, value)),
+                                 ({2: "#123456"}, value))
+        doc = json.loads(p.palette_text({}, p.Rainbow()))
+        for fields in ({"enabled": 1}, {"mode": "unknown"}, {"mode": []}, {"colors": []},
+                       {"colors": ["#ffff"]}, {"colors": "#abc123"}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                p.read_palette(json.dumps({**doc, "highlight": {**doc["highlight"], **fields}}))
+
     def test_import_native_in_both_orders(self):
         names = ["Left", "A_separator", "Middle", "B_separator", "Right"]
         sources = {"A_separator": ("A", "#ff356b76"), "B_separator": ("B", "")}

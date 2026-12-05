@@ -363,6 +363,11 @@ function lineLabel(text,id) {
 }
 function renderDetails() {
   const node=nodes.get(selected), isMod=node.type==="mod";
+  if (node.id===rootId) {
+    $("detail-type").textContent="";
+    $("details").replaceChildren(el("p","help","列表为空，可以新建分隔符。"));
+    return;
+  }
   $("detail-type").textContent=isMod ? "模组" : "虚拟分隔符";
   const body=$("details");
   const head=el("h3","",node.name);
@@ -501,12 +506,20 @@ function openPlacement(mode) {
 }
 function openRemove() {
   const node=nodes.get(selected);
-  showDialog("移除分隔符","移除",el("p","help","“" + node.name + "”下的条目将保留在原位置，提升一级。"),()=>{
+  const fields=el("div"), count=leafList(node).length;
+  fields.append(el("p","help","移除「" + node.name + "」时，是否保留组内内容？保留会将子项按原顺序提升一级。"));
+  function remove(keep) {
     const parent=parents.get(node.id), idx=parent.children.indexOf(node);
-    parent.children.splice(idx,1,...node.children); closed.delete(node.id);
-    selected=(node.children[0] || (parent.id!==rootId ? parent : root.children[0])).id;
-    render(); note("已移除分隔符“" + node.name + "”，模组顺序已保留。");return true;
-  });
+    parent.children.splice(idx,1,...(keep ? node.children : []));
+    closed.delete(node.id);
+    selected=(parent.children[idx] || parent.children[idx-1] || parent).id;
+    render();
+    note(keep ? "已移除分隔符，内容已提升一级。" : "已移除分隔符及其全部示例内容。");
+  }
+  if (count) fields.append(el("p","help","组内及子组内共有 " + count + " 个模组。实际插件卸载时会删除模组文件，并影响共用 mods 目录的其他配置档。本页仅操作示例。"));
+  fields.append(command(count ? "卸载组内 Mod" : "移除组及子分隔符",()=>{ remove(false); $("editor").close(); },"minor"));
+  showDialog("移除分隔符","保留内容",fields,()=>{ remove(true); return true; });
+  $("dialog-submit").focus();
 }
 function clearDrop() {
   for (const item of $("tree").querySelectorAll(".drop-before,.drop-after,.drop-inside")) item.classList.remove("drop-before","drop-after","drop-inside");

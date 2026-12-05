@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 import copy
 import json
 import logging
+import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -16,10 +18,15 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 PLUGIN = "Virtual Separators and Aliases"
 TITLE = "虚拟分隔符与别名"
 LAYOUT_FILE = "virtual-separators.json"
+PALETTE_KEY = "separatorPalette"
+LEVEL_HUES = (214, 162, 38, 279, 12, 190)
+RAINBOW_COLORS = ("#b94e57", "#bd713b", "#ab923a", "#46855e", "#35898d", "#526fa8", "#875d9d")
+RAINBOW_MODES = {"horizontal": "横向 · 同级顺序", "vertical": "纵向 · 嵌套深度", "both": "横纵同时"}
 Qt = QtCore.Qt
 W = QtWidgets
 INDEX_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 LOG = logging.getLogger(PLUGIN)
+ALIAS_KEY = QtCore.QKeyCombination(Qt.KeyboardModifier.ShiftModifier, Qt.Key.Key_F2)
 
 
 class Section:
@@ -418,7 +425,7 @@ def apply_block(mods, before, after, moving, undo):
         raise RuntimeError("MO2 返回的最终顺序与目标顺序不一致。")
 
 
-def commit_layout(path, expected, before, root, moving, mods, active_path):
+def commit_layout(path, expected, before, root, moving, mods, active_path, uninstall=None):
     """Stage metadata, verify MO2 moves, then atomically publish the new outline."""
     after = list(leaves(root))
     payload = encode_layout(root)
@@ -437,9 +444,14 @@ def commit_layout(path, expected, before, root, moving, mods, active_path):
             raise OSError(staged.errorString())
         if staged.write(payload) != len(payload):
             raise OSError(staged.errorString())
-        apply_block(mods, before, after, moving, undo)
-        if active_path() != path:
-            raise RuntimeError("操作期间配置档发生切换。")
+        if uninstall is None:
+            apply_block(mods, before, after, moving, undo)
+        else:
+            uninstall()
+            if ordered_names(mods) != after:
+                raise RuntimeError("卸载后的实际列表与预期不同，正在按 MO2 的实际状态刷新分组。")
+        if active_path() != path or read_optional(path) != expected:
+            raise RuntimeError("操作期间配置档或布局已变化。")
         if not staged.commit():
             raise OSError(staged.errorString())
     except Exception as error:
@@ -491,6 +503,374 @@ def readable_text(background, preferred):
     return QtGui.QColor("black" if bg > .179 else "white")
 
 
+def level_background(palette, depth, custom=""):
+    if custom:
+        tint = QtGui.QColor(custom)
+        return mix_colors(palette.base().color(), tint, tint.alphaF())
+    tint = QtGui.QColor.fromHsv(LEVEL_HUES[depth % len(LEVEL_HUES)], 132, 173)
+    return mix_colors(palette.button().color(), tint, .38)
+
+
+def color_hex(color):
+    if not color.isValid():
+        return ""
+    return color.name(QtGui.QColor.NameFormat.HexArgb) if color.alpha() < 255 else color.name()
+
+
+def pick_level_color(parent, depth, initial):
+    color = W.QColorDialog.getColor(initial, parent, f"第 {depth + 1} 级底色",
+                                    W.QColorDialog.ColorDialogOption.ShowAlphaChannel)
+    return color_hex(color)
+
+
+@dataclass(frozen=True)
+class Rainbow:
+    enabled: bool = False
+    mode: str = "both"
+    colors: tuple = RAINBOW_COLORS
+
+    def tint(self, depth, sibling, diagonal):
+        if self.mode == "horizontal":
+            index = sibling
+        elif self.mode == "vertical":
+            index = depth
+        else:
+            index = diagonal
+        return self.colors[index % len(self.colors)]
+
+    def background(self, palette, position, selected=False, hovered=False, ancestor=False, marks=()):
+        bg = level_background(palette, position[0], self.tint(*position))
+        for mark in marks:
+            bg = mix_colors(bg, mark, .30 / len(marks))
+        if selected:
+            strength = .37
+        elif hovered:
+            strength = .23
+        elif ancestor:
+            strength = .15
+        else:
+            return bg
+        contrast = QtGui.QColor("white" if bg.lightnessF() < .55 else "black")
+        return mix_colors(bg, contrast, strength)
+
+
+def palette_text(colors, highlight=None):
+    levels = {str(depth + 1): colors[depth] for depth in sorted(colors)}
+    doc = {"format": "mo2vs.palette", "version": 1, "levels": levels}
+    if highlight is not None:
+        doc.update(version=2, highlight={"enabled": highlight.enabled, "mode": highlight.mode,
+                                        "colors": list(highlight.colors)})
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def read_palette(text):
+    def unique(pairs):
+        values = {}
+        for key, value in pairs:
+            if key in values:
+                raise ValueError(f"配色文件含有重复的键：{key}")
+            values[key] = value
+        return values
+    data = json.loads(text, object_pairs_hook=unique)
+    if (not isinstance(data, dict) or data.get("format") != "mo2vs.palette"
+            or type(data.get("version")) is not int or data["version"] not in (1, 2)
+            or not isinstance(data.get("levels"), dict)):
+        raise ValueError("请选择版本为 1 或 2 的 MO2 虚拟分隔符配色方案。")
+    def valid_color(color):
+        return isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", color)
+    colors = {}
+    for level, color in data["levels"].items():
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", level) or int(level) > 2147483647:
+            raise ValueError("层级编号必须是从 1 开始的正整数。")
+        if not valid_color(color):
+            raise ValueError(f"第 {level} 级底色应为 #RRGGBB 或 #AARRGGBB。")
+        colors[int(level) - 1] = color.lower()
+    if data["version"] == 1:
+        return colors, None
+    entry = data.get("highlight")
+    if (not isinstance(entry, dict) or type(entry.get("enabled")) is not bool
+            or not isinstance(entry.get("mode"), str) or entry["mode"] not in RAINBOW_MODES):
+        raise ValueError("高亮开关或横纵排列方式无效。")
+    stops = entry.get("colors")
+    if not isinstance(stops, list) or not stops or not all(valid_color(c) for c in stops):
+        raise ValueError("彩虹色序至少应包含一种颜色，格式为 #RRGGBB 或 #AARRGGBB。")
+    return colors, Rainbow(entry["enabled"], entry["mode"], tuple(c.lower() for c in stops))
+
+
+class RainbowPanel(W.QWidget):
+    def __init__(self, plugin, value, base_color):
+        super().__init__()
+        self.plugin = plugin
+        self.base_color = base_color
+        layout = W.QVBoxLayout(self)
+        self.enabled = W.QCheckBox("启用分隔符彩虹高亮")
+        layout.addWidget(self.enabled)
+        self.mode = W.QComboBox()
+        for key, label in RAINBOW_MODES.items():
+            self.mode.addItem(label, key)
+        form = W.QFormLayout()
+        form.addRow("排列方式", self.mode)
+        layout.addLayout(form)
+        hint = W.QLabel("开启后使用下方色序，关闭后恢复层级底色。同级只计分隔符，色序循环使用。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        middle = W.QHBoxLayout()
+        self.stops = W.QListWidget()
+        self.stops.setAccessibleName("彩虹色序")
+        middle.addWidget(self.stops, 1)
+        buttons = W.QVBoxLayout()
+        self.commands = []
+        for label, fn in (("添加颜色…", self.add_color), ("修改颜色…", self.edit_color),
+                          ("移除颜色", self.remove_color), ("上移", lambda: self.move_color(-1)),
+                          ("下移", lambda: self.move_color(1))):
+            button = W.QPushButton(label)
+            button.clicked.connect(fn)
+            buttons.addWidget(button)
+            self.commands.append(button)
+        buttons.addStretch()
+        middle.addLayout(buttons)
+        layout.addLayout(middle, 1)
+        layout.addWidget(W.QLabel("分隔符预览"))
+        self.preview = W.QTreeWidget()
+        self.preview.setHeaderHidden(True)
+        self.preview.setSelectionMode(W.QAbstractItemView.SelectionMode.NoSelection)
+        self.preview.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.preview.setItemsExpandable(False)
+        self.preview.setMinimumHeight(self.fontMetrics().height() * 6 + 18)
+        layout.addWidget(self.preview, 1)
+        self.stops.itemDoubleClicked.connect(lambda *_: self.edit_color())
+        self.stops.currentRowChanged.connect(self.update_buttons)
+        self.enabled.toggled.connect(self.refresh_preview)
+        self.mode.currentIndexChanged.connect(self.refresh_preview)
+        self.set_value(value)
+
+    def value(self):
+        return Rainbow(self.enabled.isChecked(), self.mode.currentData(), tuple(self.colors))
+
+    def set_value(self, value):
+        self.colors = list(value.colors)
+        self.enabled.setChecked(value.enabled)
+        self.mode.setCurrentIndex(self.mode.findData(value.mode))
+        self.populate(0)
+
+    def populate(self, selected):
+        self.stops.clear()
+        for i, code in enumerate(self.colors, 1):
+            swatch = QtGui.QPixmap(28, 16)
+            swatch.fill(QtGui.QColor(code))
+            self.stops.addItem(W.QListWidgetItem(QtGui.QIcon(swatch), f"{i}    {code}"))
+        self.stops.setCurrentRow(selected)
+        self.update_buttons()
+        self.refresh_preview()
+
+    def update_buttons(self, *args):
+        row, count = self.stops.currentRow(), len(self.colors)
+        for button, enabled in zip(self.commands, (True, row >= 0, count > 1 and row >= 0,
+                                                   row > 0, 0 <= row < count - 1)):
+            button.setEnabled(enabled)
+
+    def choose_color(self, index):
+        color = W.QColorDialog.getColor(QtGui.QColor(self.colors[index]), self, "选择彩虹高亮色",
+                                        W.QColorDialog.ColorDialogOption.ShowAlphaChannel)
+        return color_hex(color)
+
+    def add_color(self):
+        row = self.stops.currentRow()
+        color = self.choose_color(row)
+        if color:
+            self.colors.insert(row + 1, color)
+            self.populate(row + 1)
+
+    def edit_color(self):
+        row = self.stops.currentRow()
+        if row >= 0:
+            color = self.choose_color(row)
+            if color:
+                self.colors[row] = color
+                self.populate(row)
+
+    def remove_color(self):
+        row = self.stops.currentRow()
+        if row >= 0 and len(self.colors) > 1:
+            self.colors.pop(row)
+            self.populate(min(row, len(self.colors) - 1))
+
+    def move_color(self, step):
+        row = self.stops.currentRow()
+        dest = row + step
+        if row >= 0 and 0 <= dest < len(self.colors):
+            self.colors.insert(dest, self.colors.pop(row))
+            self.populate(dest)
+
+    def refresh_preview(self, *args):
+        self.preview.clear()
+        scheme = self.value()
+        palette = self.plugin.ui.view.palette() if self.plugin.ui else self.palette()
+        root = self.preview.invisibleRootItem()
+        def item(parent, name, depth, sibling, diagonal):
+            node = W.QTreeWidgetItem(parent, [name])
+            color = (scheme.background(palette, (depth, sibling, diagonal))
+                     if scheme.enabled else self.base_color(depth))
+            node.setBackground(0, color)
+            node.setForeground(0, readable_text(color, palette.text().color()))
+            return node
+        first = item(root, "一级 A", 0, 0, 0)
+        child = item(first, "二级 A.1", 1, 0, 1)
+        item(child, "三级 A.1.1", 2, 0, 2)
+        item(first, "二级 A.2", 1, 1, 2)
+        item(root, "一级 B", 0, 1, 1)
+        self.preview.expandAll()
+
+
+class PaletteDialog(W.QDialog):
+    def __init__(self, plugin):
+        super().__init__(plugin.main)
+        self.plugin = plugin
+        self.original = plugin.palette_snapshot()
+        self.original_highlight = plugin.highlight
+        self.colors = self.original.copy()
+        self.depths = set(range(len(LEVEL_HUES)))
+        if plugin.ui:
+            self.depths.update(depth for _, depth in plugin.ui.groups.values())
+        self.setWindowTitle("分隔符配色设置")
+        self.resize(540, 540)
+        outer = W.QVBoxLayout(self)
+        scope = W.QLabel("配色适用于此 MO2 实例的所有配置档。点击「确定」应用修改。")
+        scope.setWordWrap(True)
+        outer.addWidget(scope)
+        self.tabs = W.QTabWidget()
+        outer.addWidget(self.tabs)
+        levels_page = W.QWidget()
+        layout = W.QVBoxLayout(levels_page)
+        self.tabs.addTab(levels_page, "层级底色")
+        self.rows = W.QTreeWidget()
+        self.rows.setHeaderLabels(["层级", "底色"])
+        self.rows.setRootIsDecorated(False)
+        self.rows.setAlternatingRowColors(True)
+        self.rows.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.Stretch)
+        self.rows.setAccessibleName("分隔符层级配色")
+        layout.addWidget(self.rows)
+        edit = W.QHBoxLayout()
+        self.edit_button = W.QPushButton("修改底色…")
+        self.reset_button = W.QPushButton("恢复本级默认")
+        extra = W.QPushButton("添加层级…")
+        for button in (self.edit_button, self.reset_button, extra):
+            edit.addWidget(button)
+        layout.addLayout(edit)
+        self.preview = W.QLabel()
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumHeight(42)
+        layout.addWidget(self.preview)
+        self.rainbow = RainbowPanel(plugin, plugin.highlight, self.swatch)
+        self.tabs.addTab(self.rainbow, "彩虹高亮")
+        footer = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
+        self.import_button = footer.addButton("导入方案…", W.QDialogButtonBox.ButtonRole.ActionRole)
+        self.export_button = footer.addButton("导出方案…", W.QDialogButtonBox.ButtonRole.ActionRole)
+        outer.addWidget(footer)
+        self.edit_button.clicked.connect(self.edit_color)
+        self.rows.itemDoubleClicked.connect(lambda *_: self.edit_color())
+        self.reset_button.clicked.connect(self.reset_color)
+        extra.clicked.connect(self.add_level)
+        self.rows.currentItemChanged.connect(self.show_preview)
+        self.import_button.clicked.connect(self.import_file)
+        self.export_button.clicked.connect(self.export_file)
+        footer.accepted.connect(self.accept)
+        footer.rejected.connect(self.reject)
+        ok = footer.button(W.QDialogButtonBox.StandardButton.Ok)
+        ok.setText("确定")
+        ok.setDefault(True)
+        footer.button(W.QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.populate(0)
+
+    def current_depth(self):
+        item = self.rows.currentItem()
+        return item.data(0, Qt.ItemDataRole.UserRole) if item else 0
+
+    def swatch(self, depth):
+        palette = self.plugin.ui.view.palette() if self.plugin.ui else self.palette()
+        return level_background(palette, depth, self.colors.get(depth, ""))
+
+    def populate(self, selected):
+        self.rows.clear()
+        for depth in sorted(self.depths | self.colors.keys()):
+            item = W.QTreeWidgetItem([f"第 {depth + 1} 级", self.colors.get(depth, "默认")])
+            item.setData(0, Qt.ItemDataRole.UserRole, depth)
+            swatch = QtGui.QPixmap(28, 16)
+            swatch.fill(self.swatch(depth))
+            item.setIcon(1, QtGui.QIcon(swatch))
+            self.rows.addTopLevelItem(item)
+            if depth == selected:
+                self.rows.setCurrentItem(item)
+        if self.rows.currentItem() is None:
+            self.rows.setCurrentItem(self.rows.topLevelItem(0))
+        self.show_preview()
+        self.rainbow.refresh_preview()
+
+    def show_preview(self, *args):
+        depth = self.current_depth()
+        bg = self.swatch(depth)
+        fg = readable_text(bg, self.palette().buttonText().color())
+        self.preview.setStyleSheet(f"background-color: {bg.name()}; color: {fg.name()}; font-weight: bold;")
+        self.preview.setText(f"第 {depth + 1} 级分隔符预览")
+        self.reset_button.setEnabled(depth in self.colors)
+
+    def edit_color(self):
+        depth = self.current_depth()
+        initial = QtGui.QColor(self.colors[depth]) if depth in self.colors else self.swatch(depth)
+        value = pick_level_color(self, depth, initial)
+        if value:
+            self.colors[depth] = value
+            self.populate(depth)
+
+    def reset_color(self):
+        depth = self.current_depth()
+        self.colors.pop(depth, None)
+        self.populate(depth)
+
+    def add_level(self):
+        highest = max(self.depths | self.colors.keys())
+        level, ok = W.QInputDialog.getInt(self, "添加层级", "层级编号", min(highest + 2, 2147483647), 1, 2147483647)
+        if ok:
+            self.depths.add(level - 1)
+            self.populate(level - 1)
+
+    def import_file(self):
+        name, _ = W.QFileDialog.getOpenFileName(self, "导入分隔符配色方案", "", "JSON 配色方案 (*.json)")
+        if name:
+            try:
+                colors, highlight = read_palette(Path(name).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, RecursionError) as error:
+                W.QMessageBox.warning(self, "导入失败", str(error))
+                return
+            depth = self.current_depth()
+            self.colors = colors
+            if highlight is not None:
+                self.rainbow.set_value(highlight)
+            self.populate(depth)
+
+    def export_file(self):
+        name, _ = W.QFileDialog.getSaveFileName(self, "导出分隔符配色方案", "mo2vs-palette.json", "JSON 配色方案 (*.json)")
+        if name:
+            out = QtCore.QSaveFile(name)
+            out.setDirectWriteFallback(False)
+            data = palette_text(self.colors, self.rainbow.value()).encode("utf-8")
+            if not out.open(QtCore.QIODevice.OpenModeFlag.WriteOnly) or out.write(data) != len(data) or not out.commit():
+                message = out.errorString()
+                if out.isOpen():
+                    out.cancelWriting()
+                W.QMessageBox.warning(self, "导出失败", message)
+
+    def accept(self):
+        try:
+            highlight = self.rainbow.value()
+            if self.colors != self.original or highlight != self.original_highlight:
+                self.plugin.save_palette(self.colors, highlight)
+        except Exception as error:
+            W.QMessageBox.warning(self, "保存配色失败", str(error))
+            return
+        super().accept()
+
+
 class AliasStyle(W.QProxyStyle):
     """Replace just the label after the MO2 delegate has prepared its colours and flags."""
     def __init__(self, owner):
@@ -499,6 +879,7 @@ class AliasStyle(W.QProxyStyle):
         self.label = ""
         self.capturing = False
         self.marker = QtGui.QColor()
+        self.native_tint = None
 
     def drawControl(self, control, option, painter, widget=None):
         if self.capturing:
@@ -507,9 +888,21 @@ class AliasStyle(W.QProxyStyle):
                 if brush.style() != Qt.BrushStyle.NoBrush:
                     self.marker = brush.color()
             return
-        if control == W.QStyle.ControlElement.CE_ItemViewItem and self.label:
+        if control == W.QStyle.ControlElement.CE_ItemViewItem and (self.label or self.native_tint is not None):
             option = W.QStyleOptionViewItem(option)
-            option.text = self.label
+            if self.label:
+                option.text = self.label
+            if self.native_tint is not None:
+                bg = self.native_tint
+                native = option.backgroundBrush.color()
+                base = option.index.data(Qt.ItemDataRole.BackgroundRole)
+                if isinstance(base, QtGui.QBrush):
+                    base = base.color()
+                if option.backgroundBrush.style() != Qt.BrushStyle.NoBrush and native.isValid() and native != base:
+                    bg = mix_colors(bg, native, .30)
+                option.state &= ~(W.QStyle.StateFlag.State_Selected | W.QStyle.StateFlag.State_MouseOver)
+                option.backgroundBrush = QtGui.QBrush(bg)
+                option.palette.setColor(QtGui.QPalette.ColorRole.Text, readable_text(bg, option.palette.text().color()))
         self.owner.view.style().drawControl(control, option, painter, self.owner.view)
 
 
@@ -540,14 +933,24 @@ class RowDelegate(W.QStyledItemDelegate):
             return
         opt = self.body_option(option, idx, layout)
         label = self.owner.plugin.alias(name) if idx.column() == 0 and name else ""
+        scheme = self.owner.plugin.highlight
+        key = "m:" + name if name else ""
+        position = self.owner.color_positions.get(key) if self.owner.active and scheme.enabled else None
+        if position is not None:
+            self.owner.alias_style.native_tint = scheme.background(
+                opt.palette, position, bool(opt.state & W.QStyle.StateFlag.State_Selected),
+                bool(opt.state & W.QStyle.StateFlag.State_MouseOver), key in self.owner.selected_parents)
+        if label or position is not None:
+            opt.widget = self.owner.style_widget
         if label:
             self.owner.alias_style.label = shown_name(label, name)
-            opt.widget = self.owner.style_widget
         try:
             self.original.paint(painter, opt, idx)
         finally:
             if label:
                 self.owner.alias_style.label = ""
+            if position is not None:
+                self.owner.alias_style.native_tint = None
 
     def sizeHint(self, option, idx):
         size = QtCore.QSize(self.original.sizeHint(option, idx))
@@ -627,21 +1030,20 @@ class BandOverlay(W.QWidget):
             if not rect.intersects(event.rect()):
                 continue
             group, depth = owner.groups[key]
-            selected = key == owner.group_selection or (owner.drop_target and owner.drop_target[:2] == (key, "inside"))
-            bg = owner.background(group, depth)
+            selected = key == owner.group_selection
+            drop_inside = owner.drop_target and owner.drop_target[:2] == (key, "inside")
+            scheme = owner.plugin.highlight
             marks = owner.group_marks.get(key, ())
-            for mark in marks:
-                bg = mix_colors(bg, mark, max(.3, mark.alphaF()))
-            accent = palette.highlight().color()
-            if key in owner.selected_parents:
-                bg = mix_colors(bg, accent, .48)
-            if key == owner.hover_group:
-                bg = mix_colors(bg, palette.buttonText().color(), .20)
-            if selected:
-                bg = accent
+            if scheme.enabled:
+                bg = scheme.background(palette, owner.color_positions[key], selected, key == owner.hover_group,
+                                       key in owner.selected_parents, marks)
+            else:
+                bg = owner.background(group, depth)
+            if drop_inside:
+                bg = palette.highlight().color()
             painter.fillRect(rect, bg)
             color = readable_text(bg, palette.highlightedText().color() if selected else palette.buttonText().color())
-            if selected:
+            if selected or drop_inside:
                 painter.fillRect(rect.left(), rect.top(), 3, rect.height(), color)
             for i, mark in enumerate(marks):
                 painter.fillRect(rect.right() - 4 * i - 3, rect.top(), 4, rect.height(), QtGui.QColor(mark.name()))
@@ -682,6 +1084,7 @@ class NativeList(QtCore.QObject):
         self.hover_group = None
         self.group_marks, self.selected_parents = {}, set()
         self.opened_sources, self.source_keys = set(), {}
+        self.color_positions = {}
         self.viewport_tracking = view.viewport().hasMouseTracking()
         view.viewport().setMouseTracking(True)
         self.active = self.desc = self.swallow_release = self.sending_release = False
@@ -751,22 +1154,20 @@ class NativeList(QtCore.QObject):
         return self.view.header().sectionViewportPosition(0)
 
     def background(self, group, depth):
-        palette = self.view.palette()
-        custom = self.plugin.level_color(depth) or group.color
-        if custom:
-            tint = QtGui.QColor(custom)
-            return mix_colors(palette.base().color(), tint, tint.alphaF())
-        hues = (214, 162, 38, 279, 12, 190)
-        tint = QtGui.QColor.fromHsv(hues[depth % len(hues)], 132, 173)
-        return mix_colors(palette.button().color(), tint, .38)
+        return level_background(self.view.palette(), depth, self.plugin.level_color(depth) or group.color)
 
     def schedule_marks(self, *args):
         if self.active and self.groups:
             self.mark_timer.start()
 
     def update_selected_parents(self):
-        self.selected_parents = {group for idx in self.view.selectionModel().selectedRows(0)
-                                 for group in self.paths.get("m:" + str(self.name(idx)), ())}
+        self.selected_parents = set()
+        for idx in self.view.selectionModel().selectedRows(0):
+            self.selected_parents.update(self.paths.get("m:" + str(self.name(idx)), ()))
+            parent = idx.parent()
+            while parent.isValid():
+                self.selected_parents.add("m:" + str(self.name(parent)))
+                parent = parent.parent()
         if self.group_selection:
             self.selected_parents.update(self.paths.get(self.group_selection, ()))
 
@@ -809,9 +1210,19 @@ class NativeList(QtCore.QObject):
 
     def update_overlay(self, *args):
         self.overlay.setGeometry(self.view.viewport().rect())
-        if args and not self.drag_keys and self.view.viewport().underMouse():
-            self.update_hover(self.view.viewport().mapFromGlobal(QtGui.QCursor.pos()))
+        if args and not self.drag_keys:
+            self.sync_hover()
         self.overlay.update()
+
+    def sync_hover(self):
+        viewport = self.view.viewport()
+        if self.active and self.groups and viewport.underMouse():
+            screen = QtGui.QCursor.pos()
+            pos = QtCore.QPointF(viewport.mapFromGlobal(screen))
+            event = QtGui.QHoverEvent(QtCore.QEvent.Type.HoverMove, pos, QtCore.QPointF(screen), pos)
+            W.QApplication.sendEvent(viewport, event)
+        else:
+            self.update_hover()
 
     def update_hover(self, point=None):
         key = self.hit(point) if point is not None else None
@@ -819,6 +1230,14 @@ class NativeList(QtCore.QObject):
         if hovered != self.hover_group:
             self.hover_group = hovered
             self.overlay.update()
+        if hovered is not None:
+            # The band shares a QModelIndex with its anchor mod. Clear Qt's row
+            # and branch hover without sending a widget Leave or changing selection.
+            viewport = self.view.viewport()
+            leave = QtGui.QHoverEvent(QtCore.QEvent.Type.HoverLeave, QtCore.QPointF(-1, -1),
+                                      QtCore.QPointF(viewport.mapToGlobal(point)), QtCore.QPointF(point))
+            W.QApplication.sendEvent(viewport, leave)
+        return hovered is not None
 
     def set_hidden(self, wanted):
         for refs, hide in ((self.own_hidden - wanted, False), (wanted - self.own_hidden, True)):
@@ -846,16 +1265,28 @@ class NativeList(QtCore.QObject):
         self.rows, self.locations, self.indexes, self.groups, self.paths = {}, {}, {}, {}, {}
         self.free_headers = []
         self.source_keys = {}
-        def find_sources(group):
+        self.color_positions = {}
+        def index_groups(group, depth, first):
+            sibling = 0
             for child in group.children:
+                key = key_for(child)
+                diagonal = first + sibling
                 if isinstance(child, Section):
                     if child.source and child.source in child.children:
                         mod = self.plugin.mods.getMod(child.source)
                         if mod is not None and mod.isSeparator():
-                            self.source_keys[child.source] = key_for(child)
-                    find_sources(child)
+                            self.source_keys[child.source] = key
+                    index_groups(child, depth + 1, diagonal + 1)
+                elif child != group.source and child.endswith("_separator"):
+                    mod = self.plugin.mods.getMod(child)
+                    if mod is None or not mod.isSeparator():
+                        continue
+                else:
+                    continue
+                self.color_positions[key] = (depth, sibling, diagonal)
+                sibling += 1
         if self.active:
-            find_sources(self.plugin.root)
+            index_groups(self.plugin.root, 0, 0)
         for ref in list(self.opened_sources):
             if not ref.isValid() or self.name(QtCore.QModelIndex(ref)) not in self.source_keys:
                 if ref.isValid():
@@ -960,7 +1391,7 @@ class NativeList(QtCore.QObject):
             self.group_selection = None
         view.doItemsLayout()
         self.update_selected_parents()
-        self.update_hover(view.viewport().mapFromGlobal(QtGui.QCursor.pos()) if view.viewport().underMouse() else None)
+        self.sync_hover()
         self.schedule_marks()
         self.update_overlay()
 
@@ -1055,6 +1486,11 @@ class NativeList(QtCore.QObject):
             return [self.group_selection]
         names = (self.name(idx) for idx in self.view.selectionModel().selectedRows(0))
         return [self.source_keys.get(name, "m:" + name) for name in names if name in self.plugin.members]
+
+    def can_alias(self, keys):
+        return (self.plugin.valid and len(keys) == 1 and keys[0].startswith("m:")
+                and keys[0][2:] in self.plugin.members
+                and self.plugin.regular(self.plugin.mods.getMod(keys[0][2:])))
 
     def native_selection_changed(self, selected, deselected):
         if self.group_selection and not selected.isEmpty():
@@ -1179,8 +1615,10 @@ class NativeList(QtCore.QObject):
         kind = event.type()
         E = QtCore.QEvent.Type
         if watched is self.view.viewport():
-            if kind == E.MouseMove and not self.drag_keys:
-                self.update_hover(event.position().toPoint())
+            if kind in (E.MouseMove, E.HoverEnter, E.HoverMove):
+                on_header = self.update_hover(event.position().toPoint())
+                if on_header and (kind != E.MouseMove or event.buttons() == Qt.MouseButton.NoButton):
+                    return True
             elif kind == E.Leave:
                 self.update_hover()
         if kind == E.Resize and watched is self.view.viewport():
@@ -1188,6 +1626,16 @@ class NativeList(QtCore.QObject):
             return False
         if self.sending_release:
             return False
+        if (watched is self.view and kind in (E.ShortcutOverride, E.KeyPress)
+                and event.keyCombination() == ALIAS_KEY
+                and self.view.hasFocus()):
+            # Consume the chord even on non-mod rows so it cannot start native F2 editing.
+            event.accept()
+            if kind == E.KeyPress and not event.isAutoRepeat():
+                keys = self.selected()
+                if self.can_alias(keys):
+                    self.plugin.action("name", keys)
+            return True
         if kind == E.ContextMenu:
             point = self.view.viewport().mapFromGlobal(event.globalPos())
             key = self.hit(point)
@@ -1328,10 +1776,20 @@ class MenuHook(QtCore.QObject):
                 return False
             menu_type = widget.metaObject().className()
             if menu_type == "ModListContextMenu" and widget.parentWidget() is native.view:
-                if widget.findChild(W.QMenu, "virtualSeparatorActions") is None:
-                    sub = widget.addMenu(TITLE)
-                    sub.setObjectName("virtualSeparatorActions")
-                    plugin.fill_menu(sub, native.context_keys if native.context_keys is not None else native.selected())
+                keys = native.context_keys if native.context_keys is not None else native.selected()
+                if native.can_alias(keys) and widget.findChild(QtGui.QAction, "virtualModAlias") is None:
+                    rename = QtCore.QCoreApplication.translate(menu_type, "Rename Mod...").replace("&", "")
+                    actions = widget.actions()
+                    for i, act in enumerate(actions):
+                        if act.text().split("\t", 1)[0].replace("&", "") == rename:
+                            alias = QtGui.QAction("设置模组别名…", widget)
+                            alias.setObjectName("virtualModAlias")
+                            alias.setShortcut(QtGui.QKeySequence(ALIAS_KEY))
+                            alias.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+                            alias.setShortcutVisibleInContextMenu(True)
+                            alias.triggered.connect(lambda checked=False, k=tuple(keys): plugin.action("name", k))
+                            widget.insertAction(actions[i + 1] if i + 1 < len(actions) else None, alias)
+                            break
             elif menu_type == "ModListGlobalContextMenu":
                 # This menu is populated on aboutToShow, including for blank-space clicks.
                 texts = {QtCore.QCoreApplication.translate(menu_type, text).replace("&", "")
@@ -1342,10 +1800,9 @@ class MenuHook(QtCore.QObject):
                         keys = (native.context_keys if native.context_keys is not None else native.selected()) if widget.parentWidget() is not None else []
                         virtual.triggered.connect(lambda checked=False, k=keys: plugin.action("new", k))
                         widget.insertAction(act, virtual)
-                        if widget.parentWidget() is None:
-                            migrate = QtGui.QAction("一键导入本配置档的原版分隔符", widget)
-                            migrate.triggered.connect(lambda: plugin.action("import", []))
-                            widget.insertAction(act, migrate)
+                        migrate = QtGui.QAction("一键导入本配置档的原版分隔符", widget)
+                        migrate.triggered.connect(lambda: plugin.action("import", []))
+                        widget.insertAction(act, migrate)
                         break
         except Exception as error:
             self.owner.plugin.report(error)
@@ -1360,6 +1817,9 @@ class VirtualSeparators(mobase.IPluginTool):
         self.path = self.raw = None
         self.folds, self.aliases, self.moved = {}, {}, set()
         self.level_colors = {}
+        self.highlight = Rainbow()
+        self.palette_complete = False
+        self.palette_dialog = None
         self.enabled, self.valid, self.busy = True, False, False
         self.last_error = None
 
@@ -1376,7 +1836,7 @@ class VirtualSeparators(mobase.IPluginTool):
         return "在 MO2 原生左栏管理无目录分隔符和模组别名，并同步当前配置档的真实优先级。"
 
     def version(self):
-        return mobase.VersionInfo(1, 0, 0)
+        return mobase.VersionInfo(1, 3, 2)
 
     def settings(self):
         return []
@@ -1388,7 +1848,7 @@ class VirtualSeparators(mobase.IPluginTool):
         return TITLE
 
     def tooltip(self):
-        return "管理原生列表中选定的模组或虚拟分隔符"
+        return "打开分隔符配色设置"
 
     def icon(self):
         return QtGui.QIcon()
@@ -1413,6 +1873,7 @@ class VirtualSeparators(mobase.IPluginTool):
 
     def ui_ready(self, main):
         self.main = main
+        self.load_palette()
         if self.timer is None:
             self.timer = QtCore.QTimer(main)
             self.timer.setSingleShot(True)
@@ -1444,6 +1905,8 @@ class VirtualSeparators(mobase.IPluginTool):
 
     def disable_ui(self):
         self.enabled = self.valid = False
+        if self.palette_dialog:
+            self.palette_dialog.reject()
         if self.timer:
             self.timer.stop()
         if self.ui:
@@ -1515,27 +1978,42 @@ class VirtualSeparators(mobase.IPluginTool):
             self.busy = False
 
     def require_current(self):
-        if (not self.valid or self.path != self.current_path() or self.order != ordered_names(self.mods)
+        if (self.busy or not self.valid or self.path != self.current_path() or self.order != ordered_names(self.mods)
                 or self.raw != read_optional(self.path)):
             self.schedule()
             raise RuntimeError("配置档或顺序已变化，请在更新后的列表上重试。")
 
-    def apply(self, root, moving=(), selected=None):
+    def apply(self, root, moving=(), selected=None, uninstall=()):
         self.require_current()
         before = self.order
+        removal = None
+        if uninstall:
+            targets = set(uninstall)
+            if list(leaves(root)) != [name for name in before if name not in targets]:
+                raise RuntimeError("待保存的布局与确认的卸载清单不一致。")
+            removal = lambda: self.uninstall_members(uninstall)
         self.busy = True
         try:
-            raw = commit_layout(self.path, self.raw, before, root, list(moving), self.mods, self.current_path)
+            raw = commit_layout(self.path, self.raw, before, root, list(moving), self.mods, self.current_path,
+                                uninstall=removal)
             self.root, self.raw, self.order = root, raw, list(leaves(root))
             self.members = set(self.order)
             if self.ui:
                 self.ui.rebuild()
                 if selected and selected.startswith("g:") and selected in self.ui.locations:
                     self.ui.choose_group(selected)
-            if self.order != before:
+            if self.order != before and not uninstall:
                 # 2.5.2 setPriority emits dataChanged only. Rebuild the native
                 # by-priority grouping and virtual filesystem once for the whole move.
                 self.organizer.refresh(True)
+        except Exception as error:
+            if uninstall:
+                installed = set(self.mods.allMods())
+                removed = sum(name not in installed for name in uninstall)
+                if removed:
+                    self.valid = False
+                    raise RuntimeError(f"实际已卸载 {removed}/{len(uninstall)} 个 Mod，正在更新分组。{error}") from error
+            raise
         finally:
             self.busy = False
             self.schedule()
@@ -1561,25 +2039,76 @@ class VirtualSeparators(mobase.IPluginTool):
                 self.aliases[name] = ""
         return self.aliases[name]
 
+    def load_palette(self):
+        self.level_colors = {}
+        self.highlight = Rainbow()
+        self.palette_complete = False
+        value = self.organizer.persistent(PLUGIN, PALETTE_KEY, "")
+        if value:
+            try:
+                self.level_colors, saved = read_palette(value)
+                if saved is not None:
+                    self.highlight = saved
+                self.palette_complete = True
+            except (TypeError, ValueError, RecursionError) as error:
+                LOG.warning("读取分隔符配色失败：%s", error)
+
     def level_color(self, depth):
-        if depth not in self.level_colors:
+        if not self.palette_complete and depth not in self.level_colors:
             value = self.organizer.persistent(PLUGIN, "levelColor" + str(depth), "")
-            self.level_colors[depth] = value if isinstance(value, str) and QtGui.QColor(value).isValid() else ""
-        return self.level_colors[depth]
+            color = QtGui.QColor(value) if isinstance(value, str) else QtGui.QColor()
+            self.level_colors[depth] = color_hex(color)
+        return self.level_colors.get(depth, "")
+
+    def palette_snapshot(self):
+        if not self.palette_complete:
+            # The legacy host API only supports lookup by key. A rendered tree
+            # cannot have more levels than its recursive traversal's stack limit.
+            # Scan once, on an explicit palette operation, including unused levels.
+            for depth in range(sys.getrecursionlimit()):
+                self.level_color(depth)
+            self.level_colors = {d: c for d, c in self.level_colors.items() if c}
+            self.palette_complete = True
+        return self.level_colors.copy()
+
+    def save_palette(self, colors, highlight=None):
+        if highlight is None:
+            highlight = self.highlight
+        self.organizer.setPersistent(PLUGIN, PALETTE_KEY, palette_text(colors, highlight), True)
+        self.level_colors = colors.copy()
+        self.highlight = highlight
+        self.palette_complete = True
+        if self.ui:
+            self.ui.view.viewport().update()
+            self.ui.overlay.update()
+
+    def open_palette(self):
+        if self.palette_dialog:
+            self.palette_dialog.raise_()
+            self.palette_dialog.activateWindow()
+            return True
+        dialog = self.palette_dialog = PaletteDialog(self)
+        try:
+            return dialog.exec() == W.QDialog.DialogCode.Accepted
+        finally:
+            self.palette_dialog = None
+            dialog.deleteLater()
 
     def change_level_color(self, key, reset):
         group, depth = self.ui.groups[key]
         value = ""
         if not reset:
-            color = W.QColorDialog.getColor(self.ui.background(group, depth), self.main,
-                                            f"选择第 {depth + 1} 级分隔符底色")
-            if not color.isValid():
+            current = self.level_color(depth) or group.color
+            initial = QtGui.QColor(current) if current else self.ui.background(group, depth)
+            value = pick_level_color(self.main, depth, initial)
+            if not value:
                 return False
-            value = color.name()
-        self.organizer.setPersistent(PLUGIN, "levelColor" + str(depth), value, True)
-        self.level_colors[depth] = value
-        if self.ui:
-            self.ui.overlay.update()
+        colors = self.palette_snapshot()
+        if reset:
+            colors.pop(depth, None)
+        else:
+            colors[depth] = value
+        self.save_palette(colors)
         return True
 
     def import_native(self):
@@ -1638,8 +2167,76 @@ class VirtualSeparators(mobase.IPluginTool):
     def regular(mod):
         return mod is not None and not (mod.isSeparator() or mod.isForeign() or mod.isBackup() or mod.isOverwrite())
 
+    def removal_contents(self, section):
+        removable, protected = [], []
+        for name in leaves(section):
+            mod = self.mods.getMod(name)
+            if mod is None:
+                raise RuntimeError("模组列表已变化，请刷新后重试。")
+            if self.regular(mod) and not (self.mods.state(name) & mobase.ModState.ESSENTIAL):
+                removable.append(name)
+            else:
+                protected.append(name)
+        return removable, protected
+
+    def removal_choice(self, section, removable, protected):
+        box = W.QMessageBox(self.main)
+        box.setWindowTitle("移除分隔符")
+        box.setIcon(W.QMessageBox.Icon.Question)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"移除「{section.title}」时，是否保留组内内容？")
+        info = "保留内容会将子分隔符和 Mod 按原顺序提升一级。"
+        if removable:
+            info += (f"\n\n卸载会移除全部子分隔符，并从磁盘删除组内及子组内的 {len(removable)} 个 Mod，"
+                     "包括已停用的 Mod。使用同一 mods 目录的其他配置档也将失去这些 Mod。")
+        else:
+            info += "\n\n此组没有可卸载的 Mod。"
+        if protected:
+            info += f"\n{len(protected)} 个受保护或原版分隔符条目将保留在列表中。"
+        box.setInformativeText(info)
+        details = []
+        if removable:
+            details.append("将卸载的 Mod\n" + "\n".join(removable))
+        if protected:
+            details.append("将保留的条目\n" + "\n".join(protected))
+        if details:
+            box.setDetailedText("\n\n".join(details))
+        keep = box.addButton("保留内容", W.QMessageBox.ButtonRole.AcceptRole)
+        discard = box.addButton("卸载组内 Mod" if removable else "移除组及子分隔符",
+                                W.QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("取消", W.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is keep:
+            return "keep"
+        if box.clickedButton() is discard:
+            return "discard"
+        return "cancel"
+
+    def uninstall_members(self, names):
+        path, raw = self.path, self.raw
+        # Flush pending profile changes while all native mod indexes are still valid.
+        self.organizer.refresh(True)
+        if self.current_path() != path or read_optional(path) != raw or ordered_names(self.mods) != self.order:
+            raise RuntimeError("配置档或顺序已变化，请重新选择要卸载的分隔符。")
+        if any(self.mods.state(name) & mobase.ModState.ESSENTIAL for name in names):
+            raise RuntimeError("组内包含新受保护的条目，请重新确认卸载清单。")
+        try:
+            for name in names:
+                if self.current_path() != path or read_optional(path) != raw:
+                    raise RuntimeError("配置档或分组已变化。")
+                mod = self.mods.getMod(name)
+                if not self.regular(mod) or not self.mods.removeMod(mod):
+                    raise RuntimeError(f"MO2 未能卸载「{name}」。")
+        finally:
+            # Rebuild native indexes from disk before anyone reads profile priorities.
+            self.organizer.refresh(False)
+
     def action(self, which, keys):
         try:
+            if which == "palette":
+                return self.open_palette() if self.enabled else False
             self.require_current()
             if which == "import":
                 return self.import_native()
@@ -1651,10 +2248,16 @@ class VirtualSeparators(mobase.IPluginTool):
             found = locate(root, key) if key else None
             node = found[2] if found else None
             if which == "remove" and isinstance(node, Section):
+                removable, protected = self.removal_contents(node)
+                choice = self.removal_choice(node, removable, protected)
+                if choice not in ("keep", "discard"):
+                    return False
+                self.require_current()
+                if checkpoint != (self.path, self.raw, self.order) or self.removal_contents(node) != (removable, protected):
+                    raise RuntimeError("配置档或组内内容已变化，请重新选择。")
                 parent, i, _ = found
-                parent.children[i:i+1] = node.children
-                self.ui.group_selection = None
-                return self.apply(root)
+                parent.children[i:i+1] = node.children if choice == "keep" else protected
+                return self.apply(root, uninstall=removable if choice == "discard" else ())
             if which in ("new", "child"):
                 if which == "child" and not isinstance(node, Section):
                     raise ValueError("请先选中一个虚拟分隔符。")
@@ -1700,20 +2303,18 @@ class VirtualSeparators(mobase.IPluginTool):
 
     def fill_menu(self, menu, keys):
         group = len(keys) == 1 and keys[0].startswith("g:")
-        regular = len(keys) == 1 and keys[0].startswith("m:") and self.regular(self.mods.getMod(keys[0][2:]))
         actions = [("new", "新建虚拟分隔符…" if self.ui.active else "按优先级新建虚拟分隔符…")]
         if group:
-            actions.extend((("child", "新建子分隔符…"), ("name", "重命名分隔符…"), ("remove", "移除分隔符，保留内容")))
+            actions.extend((("child", "新建子分隔符…"), ("name", "重命名分隔符…"), ("remove", "移除分隔符")))
             if keys[0] in self.ui.groups:
                 depth = self.ui.groups[keys[0]][1]
                 actions.append(("level_color", f"设置第 {depth + 1} 级底色…"))
                 if self.level_color(depth):
                     actions.append(("reset_level_color", "恢复本级默认底色"))
-        elif regular:
-            actions.append(("name", "设置模组别名…"))
         for which, label in actions:
             menu.addAction(label).triggered.connect(lambda checked=False, op=which: self.action(op, keys))
         menu.addSeparator()
+        menu.addAction("分隔符配色设置…").triggered.connect(lambda: self.action("palette", []))
         menu.addAction("一键导入本配置档的原版分隔符").triggered.connect(lambda: self.action("import", []))
 
     def menu(self, keys, point):
@@ -1727,12 +2328,7 @@ class VirtualSeparators(mobase.IPluginTool):
             return
         if self.main is None:
             self.ui_ready(self._parentWidget().window())
-        if self.ui is None:
-            self.enable_ui()
-        if self.ui is not None:
-            self.refresh()
-            if self.valid:
-                self.menu(self.ui.selected(), QtGui.QCursor.pos())
+        self.action("palette", [])
 
 
 def createPlugin():

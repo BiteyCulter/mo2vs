@@ -8,6 +8,7 @@ import os
 import time
 import traceback
 from pathlib import Path
+from unittest.mock import patch
 
 import mobase
 from PyQt6 import QtCore as C
@@ -117,6 +118,12 @@ class Probe(mobase.IPlugin):
                 check(self.plugin.valid and self.ui.active, self.plugin.last_error)
                 if self.phase == "exercise":
                     self.exercise()
+                elif self.phase == "menus":
+                    self.check_tool_and_alias()
+                    self.menu("m:Smart Talk", "新建虚拟分隔符", "菜单验收")
+                    check("Smart Talk" in self.section("菜单验收")["children"])
+                    self.menu("m:Smart Talk", "一键导入")
+                    check(self.section("Existing")["source_separator"] == "Existing_separator")
                 elif self.phase == "detached":
                     group = self.section("Existing")
                     check("source_separator" not in group and group["children"] == ["Native member"], group)
@@ -129,6 +136,9 @@ class Probe(mobase.IPlugin):
                     check(self.section("Existing")["source_separator"] == "Existing_separator")
                     check(self.section("Existing")["children"] == ["Existing_separator", "Native member"])
                     check(self.plugin.level_color(1) == "#723b62", "saved level color")
+                    check(self.plugin.level_color(12) == "#80224488", "imported palette after restart")
+                    check(self.plugin.highlight.enabled and self.plugin.highlight.mode == "both")
+                    check(self.plugin.highlight.colors == ("#973f55", "#3269a5", "#8e713d"))
                     self.toggle_in_settings()
             self.record("pass", self.phase)
         except Exception:
@@ -162,7 +172,7 @@ class Probe(mobase.IPlugin):
                 tree.setCurrentItem(items[0])
                 version = dialog.findChild(W.QLabel, "versionLabel").text()
                 # MO2 2.5.2 displays the canonical four-part form in Settings.
-                check(version == "1.0.0.0", version)
+                check(version == "1.3.2.0", version)
                 switch = dialog.findChild(W.QCheckBox, "enabledCheckbox")
                 for enabled in (False, True, False):
                     switch.click()
@@ -237,6 +247,12 @@ class Probe(mobase.IPlugin):
             modifiers,
         )
 
+    def hover(self, point, old):
+        self.mouse(C.QEvent.Type.MouseMove, point, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+        event = G.QHoverEvent(C.QEvent.Type.HoverMove, C.QPointF(point),
+                              C.QPointF(self.viewport.mapToGlobal(point)), C.QPointF(old))
+        W.QApplication.sendEvent(self.viewport, event)
+
     def drag(self, source, target, edge="center", x=145):
         a, b = self.point(source), self.point(target, edge, x)
         self.mouse(
@@ -263,7 +279,16 @@ class Probe(mobase.IPlugin):
         def dialog():
             modal = W.QApplication.activeModalWidget()
             try:
-                if isinstance(value, G.QColor):
+                if callable(value):
+                    value(modal)
+                elif label == "移除":
+                    check(isinstance(modal, W.QMessageBox) and modal.windowTitle() == "移除分隔符")
+                    check(modal.defaultButton().text() == "保留内容")
+                    if value == "卸载组内 Mod":
+                        check("其他配置档" in modal.informativeText())
+                        check("Removal A" in modal.detailedText() and "Removal B" in modal.detailedText())
+                    next(button for button in modal.buttons() if button.text() == value).click()
+                elif isinstance(value, G.QColor):
                     check(isinstance(modal, W.QColorDialog), str(modal))
                     modal.setCurrentColor(value)
                     modal.accept()
@@ -284,14 +309,25 @@ class Probe(mobase.IPlugin):
             menu = W.QApplication.activePopupWidget()
             try:
                 check(isinstance(menu, W.QMenu), str(menu))
-                sub = menu.findChild(W.QMenu, "virtualSeparatorActions")
+                target = menu
                 if key.startswith("m:"):
                     check(menu.metaObject().className() == "ModListContextMenu")
-                    check(sub is not None, [a.text() for a in menu.actions()])
-                target = sub if sub and label != "Information" else menu
+                    check(menu.findChild(W.QMenu, "virtualSeparatorActions") is None)
+                    if label in ("新建虚拟分隔符", "一键导入"):
+                        target = next(a.menu() for a in menu.actions()
+                                      if a.menu() and a.menu().metaObject().className() == "ModListGlobalContextMenu")
+                        target.popup(menu.mapToGlobal(C.QPoint(menu.width(), 0)))
+                    elif label == "设置模组别名":
+                        actions = menu.actions()
+                        rename = C.QCoreApplication.translate("ModListContextMenu", "Rename Mod...").replace("&", "")
+                        i = next(i for i, a in enumerate(actions) if a.text().replace("&", "") == rename)
+                        check(actions[i + 1].objectName() == "virtualModAlias")
+                        check(actions[i + 1].shortcut() == G.QKeySequence("Shift+F2"))
                 act = next(a for a in target.actions() if label in a.text().replace("&", ""))
+                if target is not menu:
+                    target.close()
                 menu.close()
-                instant = label in ("移除", "一键导入")
+                instant = label == "一键导入"
                 if not instant:
                     C.QTimer.singleShot(100, dialog)
                 act.trigger()
@@ -311,6 +347,49 @@ class Probe(mobase.IPlugin):
         settle(180)
         check(not errors, errors)
         check(not self.plugin.last_error, self.plugin.last_error)
+
+    def check_tool_and_alias(self):
+        errors = []
+        seen = []
+        def inspect_dialog():
+            dialog = W.QApplication.activeModalWidget()
+            try:
+                if seen:
+                    check(isinstance(dialog, W.QInputDialog) and "Smart Talk" in dialog.labelText(), str(dialog))
+                    check(dialog.textValue() == "临时别名")
+                    dialog.setTextValue("智能对话")
+                    dialog.accept()
+                else:
+                    check(dialog is self.plugin.palette_dialog and dialog.windowTitle() == "分隔符配色设置")
+                    dialog.reject()
+                seen.append(True)
+            except Exception:
+                errors.append(traceback.format_exc())
+                if dialog:
+                    dialog.close()
+
+        tools_menu = self.main.findChild(G.QAction, "actionTool").menu()
+        tools_menu.popup(self.main.mapToGlobal(C.QPoint(30, 30)))
+        entry = next(a for a in tools_menu.actions() if a.text().replace("&", "") == "虚拟分隔符与别名")
+        tools_menu.close()
+        C.QTimer.singleShot(100, inspect_dialog)
+        entry.trigger()
+        until(lambda: seen or errors)
+        check(not errors, errors)
+        self.menu("m:Smart Talk", "设置模组别名", "临时别名")
+        self.click(self.point("m:Smart Talk"))
+        W.QApplication.setActiveWindow(self.main)
+        self.view.setFocus()
+        settle(100)
+        check(self.plugin.alias("Smart Talk") == "临时别名")
+        check(self.view.hasFocus() and self.ui.selected() == ["m:Smart Talk"],
+              (str(W.QApplication.focusWidget()), self.view.hasFocus(), self.ui.selected()))
+        C.QTimer.singleShot(100, inspect_dialog)
+        for kind in (C.QEvent.Type.KeyPress, C.QEvent.Type.KeyRelease):
+            W.QApplication.sendEvent(self.view, G.QKeyEvent(kind, Qt.Key.Key_F2, Qt.KeyboardModifier.ShiftModifier))
+        until(lambda: len(seen) == 2 or errors)
+        check(not errors and self.plugin.alias("Smart Talk") == "智能对话", errors)
+        self.record("tool-settings-and-alias-shortcut", seen)
 
     def check_group_across_cc(self, title):
         original = self.layout()
@@ -334,6 +413,7 @@ class Probe(mobase.IPlugin):
 
     def exercise(self):
         check(self.order() == MODS, self.order())
+        self.check_uninstall_group()
         model, selection = self.view.model(), self.view.selectionModel()
         folders = set(Path(self.host.modsPath()).iterdir())
         check(self.mods.getMod("Existing_separator").isSeparator())
@@ -346,21 +426,43 @@ class Probe(mobase.IPlugin):
         self.record("native-menu-create", self.layout())
         self.check_group_across_cc("对话")
         d, p = ("g:" + self.section(name)["id"] for name in ("对话", "补丁"))
+        self.set_rainbow(p, True, "horizontal")
+        sequence = self.plugin.highlight.colors
+        check((self.band_color(d), self.band_color(p)) == sequence[:2], "horizontal siblings")
+        check(self.row_color("Existing_separator") == sequence[2], ("native separator", self.row_color("Existing_separator")))
+        check(self.row_color("Empty_separator") == sequence[3], "second native separator")
         self.drag(p, d)
         check(self.section("对话")["children"][-1]["id"] == p[2:])
         check(self.order() == MODS)
         self.click(self.point("m:Other"))
         settle()
+        W.QApplication.sendEvent(self.viewport, C.QEvent(C.QEvent.Type.Leave))
+        check(self.band_color(d) == self.band_color(p) == sequence[0], "horizontal resets in each parent")
+        self.set_rainbow(p, True, "vertical")
         parent_color, child_color = self.band_color(d), self.band_color(p)
-        check(parent_color != child_color, (parent_color, child_color))
-        self.mouse(C.QEvent.Type.MouseMove, self.point(p), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
-        check(self.band_color(p) != child_color, "header hover")
+        check((parent_color, child_color) == sequence[:2], "vertical nesting")
+        previous = self.point("m:Other")
+        self.hover(previous, previous)
+        plain = self.row_color("Patch A")
+        body, heading = self.point("m:Patch A"), self.point(p)
+        self.hover(body, previous)
+        native_hover = self.row_color("Patch A")
+        self.hover(heading, body)
+        check(self.row_color("Patch A") == plain, ("heading hovered its member", plain, self.row_color("Patch A")))
+        hovered = self.band_color(p)
+        check(hovered != child_color, "header hover")
+        self.hover(body, heading)
+        check(self.row_color("Patch A") == native_hover, "native hover did not return to the body")
+        self.hover(heading, body)
+        self.record("header-member-hover", [plain, native_hover, self.row_color("Patch A")])
         self.click(self.point(p))
-        check(self.band_color(p) == self.view.palette().highlight().color().name(), "header selection")
+        check(self.band_color(p) not in (child_color, hovered), "stronger selection")
         self.click(self.point("m:Patch A"))
         check(self.band_color(d) != parent_color and self.band_color(p) != child_color, "nested selection")
         self.record("nested-header-colors", [parent_color, child_color])
+        self.set_rainbow(p, False, "both")
         self.menu(p, "设置第 2 级底色", G.QColor("#723b62"))
+        self.check_palette_settings(p)
         self.click(self.point("m:Other"))
         settle(200)
         W.QApplication.sendEvent(self.viewport, C.QEvent(C.QEvent.Type.Leave))
@@ -373,6 +475,13 @@ class Probe(mobase.IPlugin):
         self.menu(d, "新建子分隔符", "补丁")
         empty = "g:" + self.section("对话")["children"][-1]["id"]
         check(empty != p)
+        self.menu(empty, "新建子分隔符", "三级示例")
+        grandchild = self.ui.group_selection
+        self.set_rainbow(d, True, "both")
+        actual = [self.band_color(k) for k in (d, empty, p, grandchild)]
+        check(actual == ["#973f55", "#3269a5", "#3269a5", "#8e713d"], actual)
+        self.record("combined-rainbow-pixels", actual)
+        self.menu(grandchild, "移除", "保留内容")
         self.click(self.ui.arrow_rect(1, self.ui.rect(empty)).center())
         check(empty[2:] in self.ui.closed)
         self.drag("m:Smart Talk", empty)
@@ -380,10 +489,11 @@ class Probe(mobase.IPlugin):
         check(empty[2:] not in self.ui.closed)
         self.menu(empty, "重命名", "临时子组")
         check(self.section("对话")["children"][-1]["name"] == "临时子组")
-        self.menu(empty, "移除")
+        self.menu(empty, "移除", "保留内容")
         check(self.section("对话")["children"] == MODS[:2])
         self.record("nested-empty-fold-promote", self.order())
-        self.menu("m:Smart Talk", "设置模组别名", "智能对话")
+        self.check_tool_and_alias()
+        self.set_rainbow(d, True, "both")
         self.verify_native_controls()
         self.drag(p, "m:Other", "bottom")
         check(self.order() == [*MODS[:2], "Other", *MODS[2:4]], self.order())
@@ -405,7 +515,9 @@ class Probe(mobase.IPlugin):
         check(self.order() == MODS)
         self.drag(p, "m:Other", "bottom")
         self.profiles()
+        self.set_rainbow(d, False, "both")
         self.import_separators()
+        self.set_rainbow(d, True, "both")
         check(self.view.model() is model and self.view.selectionModel() is selection)
         check(set(Path(self.host.modsPath()).iterdir()) == folders)
 
@@ -419,6 +531,65 @@ class Probe(mobase.IPlugin):
         )
         settle(700)
         check(self.mods.priority(name) == priority, (name, priority, self.mods.priority(name)))
+
+    def check_uninstall_group(self):
+        names = ["Removal A", "Removal B"]
+        mods_dir = Path(self.host.modsPath()).resolve()
+        check(mods_dir == self.base / "Instance/mods", "unexpected mods directory")
+        for name in names:
+            check((mods_dir / name).resolve() == mods_dir / name and (mods_dir / name / "fixture.txt").is_file())
+        self.click(self.point("m:" + names[0]))
+        self.click(self.point("m:" + names[1]), Qt.KeyboardModifier.ShiftModifier)
+        self.menu("m:Removal B", "新建虚拟分隔符", "卸载测试")
+        key = "g:" + self.section("卸载测试")["id"]
+        self.menu(key, "新建子分隔符", "子组")
+        nested = self.ui.group_selection
+        self.drag("m:Removal B", nested)
+        before = self.plugin.path.read_bytes()
+        initial = list(self.mods.allModsByProfilePriority())
+        self.menu(key, "移除", "取消")
+        check(before == self.plugin.path.read_bytes() and all((mods_dir / name).is_dir() for name in names))
+        self.menu(key, "移除", "卸载组内 Mod")
+        until(lambda: self.plugin.valid and key not in self.ui.groups)
+        check(all(not (mods_dir / name).exists() and self.mods.getMod(name) is None for name in names))
+        check(list(self.mods.allModsByProfilePriority()) == [n for n in initial if n not in names])
+        check(nested not in self.ui.groups and all(n not in flatten(self.layout()) for n in names))
+        self.record("remove-and-uninstall", names)
+
+    def set_rainbow(self, key, enabled, mode):
+        def configure(dialog):
+            panel = dialog.rainbow
+            dialog.tabs.setCurrentWidget(panel)
+            panel.enabled.setChecked(enabled)
+            panel.mode.setCurrentIndex(panel.mode.findData(mode))
+            dialog.findChild(W.QDialogButtonBox).button(W.QDialogButtonBox.StandardButton.Ok).click()
+        self.menu(key, "分隔符配色设置", configure)
+        self.click(self.point("m:Other"))
+        settle(200)
+        W.QApplication.sendEvent(self.viewport, C.QEvent(C.QEvent.Type.Leave))
+
+    def check_palette_settings(self, key):
+        source, exported = self.base / "palette-in.json", self.base / "palette-out.json"
+        doc = {"format": "mo2vs.palette", "version": 2, "levels": {"2": "#723b62", "13": "#80224488"},
+               "highlight": {"enabled": False, "mode": "both", "colors": ["#973f55", "#3269a5", "#8e713d"]}}
+        source.write_text(json.dumps(doc), encoding="utf-8")
+
+        def edit(dialog, save):
+            check(dialog.windowTitle() == "分隔符配色设置")
+            with patch.object(W.QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                dialog.import_button.click()
+            with patch.object(W.QFileDialog, "getSaveFileName", return_value=(str(exported), "")):
+                dialog.export_button.click()
+            check(json.loads(exported.read_bytes()) == doc)
+            check(self.plugin.level_color(12) == "", "unsaved color reached the list")
+            button = W.QDialogButtonBox.StandardButton.Ok if save else W.QDialogButtonBox.StandardButton.Cancel
+            dialog.findChild(W.QDialogButtonBox).button(button).click()
+
+        self.menu(key, "分隔符配色设置", lambda dialog: edit(dialog, False))
+        check(self.plugin.level_color(12) == "")
+        self.menu(key, "分隔符配色设置", lambda dialog: edit(dialog, True))
+        check(self.plugin.level_color(12) == "#80224488")
+        self.record("palette-settings-import-export", doc["levels"])
 
     def import_separators(self):
         initial = list(self.mods.allModsByProfilePriority())
@@ -485,6 +656,7 @@ class Probe(mobase.IPlugin):
             )
             settle(400)
             if name == "Secondary":
+                check(all(self.mods.getMod(n) is None for n in ("Removal A", "Removal B")))
                 groups = [n for n in self.layout() if isinstance(n, dict)]
                 check(
                     [(g["name"], g["id"], g["children"]) for g in groups]
