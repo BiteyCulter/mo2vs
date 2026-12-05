@@ -54,7 +54,7 @@ def prepare(installed):
         "check_for_updates=false\nlog_level=0\ncollapsible_separators_asc=true\ncollapsible_separators_dsc=true\n",
         encoding="utf-8",
     )
-    native_tail = ["Removal A", "Removal B", EXISTING_SEPARATOR, "Native member", "Empty_separator"]
+    native_tail = ["Removal A", "Removal B", EXISTING_SEPARATOR, "Native member", "Smart Talk Addon", "Empty_separator"]
     for name in [*MODS, *native_tail]:
         (instance / "mods" / name).mkdir(parents=True)
     for name in ("Removal A", "Removal B"):

@@ -207,6 +207,138 @@ class Dialogs(unittest.TestCase):
         if not getattr(self, "cpp_owned", False):
             self.assertTrue(any(m is self.proxy for m,_ in self.original.calls))
 
+    def test_fold_commands_restore_by_id_and_profile(self):
+        g = p.Section
+        root = g(children=[g("同名", "a/b", [g("目标", "target", [g("子", "inner", self.mods.names[:1])]),
+                                              g("同名", "sibling", self.mods.names[1:2])]),
+                           g("同名", "other", self.mods.names[2:])])
+        self.plugin.apply(root)
+        original = self.P.read_bytes()
+        self.assertEqual(self.ui.closed, set())
+        self.plugin.action("collapse", [])
+        self.assertEqual(self.ui.closed, {"a/b", "target", "inner", "sibling", "other"})
+        self.plugin.action("others", ["g:target"])
+        expected = {"inner", "sibling", "other"}
+        self.assertEqual(self.ui.closed, expected)
+        self.assertTrue(self.ui.rect("g:target").height() > 0)
+        second = self.path / "Second"
+        second.mkdir()
+        (second / p.LAYOUT_FILE).write_bytes(original)
+        self.host.path = second
+        self.plugin.profile_changed()
+        self.plugin.refresh()
+        self.assertEqual(self.ui.closed, set())
+        self.ui.toggle("g:a/b")
+        self.host.path = self.path
+        self.plugin.profile_changed()
+        self.plugin.refresh()
+        self.assertEqual(self.ui.closed, expected)
+        self.plugin.disable_ui()
+        self.plugin.enable_ui()
+        self.ui = self.plugin.ui
+        self.assertEqual(self.ui.closed, expected)
+        self.plugin.action("expand", [])
+        self.assertEqual(self.ui.closed, set())
+        self.assertEqual(self.P.read_bytes(), original)
+        self.assertEqual(self.mods.moves, [])
+
+    def test_new_child_opens_persisted_parent(self):
+        self.setup_groups()
+        self.ui.toggle("g:dialog")
+        with patch.object(QtWidgets.QInputDialog, "getText", return_value=("新建", True)):
+            self.assertTrue(self.plugin.action("child", ["g:dialog"]))
+        self.plugin.disable_ui()
+        self.plugin.enable_ui()
+        self.ui = self.plugin.ui
+        self.assertFalse(self.ui.closed)
+
+    def test_fold_level_uses_only_direct_siblings_of_the_clicked_heading(self):
+        g = p.Section
+        root = g(children=[
+            g("1", "one", [g("a", "a", [g("同名", "aa", self.mods.names[:1]),
+                                        g("同名", "ab", self.mods.names[1:2])]),
+                           g("b", "b", [g("同名", "ba", self.mods.names[2:3])]), g("c", "c")]),
+            g("2", "two", [g("a", "d", self.mods.names[3:4]), g("b", "e", self.mods.names[4:]), g("f", "f")]),
+            g("3", "three")])
+        self.plugin.apply(root)
+        raw = self.P.read_bytes()
+        def level_actions(key):
+            menu = QtWidgets.QMenu(self.window)
+            self.plugin.fill_menu(menu, [key])
+            return [a for a in menu.actions() if a.text() in ("展开本级", "折叠本级")]
+        for key in ("g:one", "g:two", "g:three"):
+            self.assertFalse(level_actions(key))
+            self.assertFalse(self.plugin.action("collapse_level", [key]))
+        for key in ("g:ab", "g:b", "g:e"):
+            self.ui.toggle(key)
+        self.ui.choose_group("g:a")
+        action, = level_actions("g:a")
+        self.assertEqual(action.text(), "折叠本级")
+        action.trigger()
+        self.assertEqual(self.ui.closed, {"a", "b", "c", "ab", "e"})
+        self.assertEqual(self.ui.selected(), ["g:a"])
+        action, = level_actions("g:c")
+        self.assertEqual(action.text(), "展开本级")
+        action.trigger()
+        self.assertEqual(self.ui.closed, {"ab", "e"})
+        self.view.sortByColumn(9, Qt.SortOrder.DescendingOrder)
+        QTest.qWait(90)
+        level_actions("g:aa")[0].trigger()
+        self.assertEqual(self.ui.closed, {"aa", "ab", "e"})
+        self.plugin.disable_ui()
+        self.plugin.enable_ui()
+        self.ui = self.plugin.ui
+        self.assertEqual(self.ui.closed, {"aa", "ab", "e"})
+        self.assertEqual(self.P.read_bytes(), raw)
+        self.assertEqual(self.mods.moves, [])
+
+    def test_menu_hover_moves_without_triggering_commands(self):
+        self.setup_groups()
+        self.plugin.menu(["g:dialog"], self.view.mapToGlobal(QtCore.QPoint(20, 20)))
+        app.processEvents()
+        menu = QtWidgets.QApplication.activePopupWidget()
+        self.assertIsInstance(menu, QtWidgets.QMenu)
+        first, second = menu.actions()[:2]
+        triggered = []
+        menu.triggered.connect(triggered.append)
+        def move(action):
+            pos = menu.actionGeometry(action).center()
+            app.sendEvent(menu, QtGui.QMouseEvent(QtCore.QEvent.Type.MouseMove, QtCore.QPointF(pos),
+                          QtCore.QPointF(menu.mapToGlobal(pos)), Qt.MouseButton.NoButton,
+                          Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+            self.assertIs(menu.activeAction(), action)
+        def pixel(action):
+            rect = menu.actionGeometry(action)
+            image = menu.grab().toImage()
+            scale = image.devicePixelRatio()
+            return image.pixelColor(round((rect.left() + 8) * scale), round(rect.center().y() * scale)).name()
+        try:
+            move(second)
+            plain, hot = pixel(first), pixel(second)
+            move(first)
+            self.assertNotEqual(plain, pixel(first))
+            self.assertNotEqual(hot, pixel(second))
+            move(second)
+            self.assertEqual(plain, pixel(first))
+            self.assertFalse(triggered)
+        finally:
+            menu.close()
+
+    def test_recursive_fold_shortcuts(self):
+        self.setup_groups()
+        self.plugin.move(["g:patch"], "g:dialog", "inside")
+        self.ui.choose_group("g:dialog")
+        raw = self.P.read_bytes()
+        QTest.keyClick(self.view, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(self.ui.closed, {"dialog", "patch"})
+        pos = self.ui.arrow_rect(0, self.ui.rect("g:dialog")).center()
+        QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos)
+        self.assertFalse(self.ui.closed)
+        self.ui.choose_group("g:patch")
+        self.plugin.action("collapse", [])
+        self.assertEqual(self.ui.selected(), ["g:dialog"])
+        self.assertEqual(self.P.read_bytes(), raw)
+
     def test_external_sync_restart_migration(self):
         old={"version":1,"order":self.mods.names.copy(),"markers":[[0,"+","dialog","对话"],[2,"-","dialog"],
              [2,"+","patch","补丁"],[4,"-","patch"]]}

@@ -124,17 +124,31 @@ class Probe(mobase.IPlugin):
                     check("Smart Talk" in self.section("菜单验收")["children"])
                     self.menu("m:Smart Talk", "一键导入")
                     check(self.section("Existing")["source_separator"] == "Existing_separator")
+                    test_key = "g:" + self.section("菜单验收")["id"]
+                    self.menu(test_key, "折叠所有")
+                    edit = self.main.findChild(W.QLineEdit, "modFilterEdit")
+                    edit.setText("智能")
+                    settle(350)
+                    check(self.ui.rect("m:Smart Talk").height() > 0 and "Smart Talk Addon" not in self.ui.indexes)
+                    edit.clear()
+                    settle(350)
+                    check(test_key[2:] in self.ui.closed)
+                    self.menu(test_key, "展开所有")
                 elif self.phase == "detached":
                     group = self.section("Existing")
-                    check("source_separator" not in group and group["children"] == ["Native member"], group)
+                    check("source_separator" not in group and group["children"] == ["Native member", "Smart Talk Addon"], group)
                     check(group.get("color") == "#ff356b76" and self.section("Empty")["children"] == [])
                     check(self.ui.rect("g:" + group["id"]).bottom() < self.ui.rect("m:Native member").top())
                 else:
+                    saved = "g:" + self.section("对话")["id"]
+                    check(saved[2:] in self.ui.closed and self.ui.rect("m:Smart Talk").height() == 0,
+                          "collapsed group survived restart")
+                    self.ui.toggle(saved)
                     check(self.order() == [*MODS[:2], "Other", *MODS[2:4]])
                     check(self.section("补丁")["children"] == MODS[2:4])
                     check(self.plugin.alias("Smart Talk") == "智能对话")
                     check(self.section("Existing")["source_separator"] == "Existing_separator")
-                    check(self.section("Existing")["children"] == ["Existing_separator", "Native member"])
+                    check(self.section("Existing")["children"] == ["Existing_separator", "Native member", "Smart Talk Addon"])
                     check(self.plugin.level_color(1) == "#723b62", "saved level color")
                     check(self.plugin.level_color(12) == "#80224488", "imported palette after restart")
                     check(self.plugin.highlight.enabled and self.plugin.highlight.mode == "both")
@@ -172,7 +186,7 @@ class Probe(mobase.IPlugin):
                 tree.setCurrentItem(items[0])
                 version = dialog.findChild(W.QLabel, "versionLabel").text()
                 # MO2 2.5.2 displays the canonical four-part form in Settings.
-                check(version == "1.3.2.0", version)
+                check(version == "1.4.1.0", version)
                 switch = dialog.findChild(W.QCheckBox, "enabledCheckbox")
                 for enabled in (False, True, False):
                     switch.click()
@@ -310,10 +324,14 @@ class Probe(mobase.IPlugin):
             try:
                 check(isinstance(menu, W.QMenu), str(menu))
                 target = menu
+                if key.startswith("g:"):
+                    level = [a for a in menu.actions() if a.text() in ("折叠本级", "展开本级")]
+                    check(len(level) == int(bool(self.ui.paths[key])), (key, [a.text() for a in level]))
                 if key.startswith("m:"):
                     check(menu.metaObject().className() == "ModListContextMenu")
                     check(menu.findChild(W.QMenu, "virtualSeparatorActions") is None)
-                    if label in ("新建虚拟分隔符", "一键导入"):
+                    if label in ("新建虚拟分隔符", "一键导入", "Disable all matching mods",
+                                 "Enable all matching mods", "Export to csv"):
                         target = next(a.menu() for a in menu.actions()
                                       if a.menu() and a.menu().metaObject().className() == "ModListGlobalContextMenu")
                         target.popup(menu.mapToGlobal(C.QPoint(menu.width(), 0)))
@@ -323,11 +341,14 @@ class Probe(mobase.IPlugin):
                         i = next(i for i, a in enumerate(actions) if a.text().replace("&", "") == rename)
                         check(actions[i + 1].objectName() == "virtualModAlias")
                         check(actions[i + 1].shortcut() == G.QKeySequence("Shift+F2"))
+                        self.check_menu_hover(menu, actions[i], actions[i + 1])
                 act = next(a for a in target.actions() if label in a.text().replace("&", ""))
+                if label == "折叠本级":
+                    self.check_menu_hover(menu, act, next(a for a in menu.actions() if a.text() == "展开所有"))
                 if target is not menu:
                     target.close()
                 menu.close()
-                instant = label == "一键导入"
+                instant = label in ("一键导入", "折叠所有", "展开所有", "折叠其他", "折叠本级", "展开本级")
                 if not instant:
                     C.QTimer.singleShot(100, dialog)
                 act.trigger()
@@ -347,6 +368,30 @@ class Probe(mobase.IPlugin):
         settle(180)
         check(not errors, errors)
         check(not self.plugin.last_error, self.plugin.last_error)
+
+    def check_menu_hover(self, menu, first, second):
+        def hover(action):
+            pos = menu.actionGeometry(action).center()
+            # QMenu intentionally ignores initial motions near the popup point.
+            for offset in range(-14, 1, 2):
+                point = pos + C.QPoint(offset, 0)
+                event = G.QMouseEvent(C.QEvent.Type.MouseMove, C.QPointF(point), C.QPointF(menu.mapToGlobal(point)),
+                                      Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+                W.QApplication.sendEvent(menu, event)
+            active, hit = menu.activeAction(), menu.actionAt(pos)
+            check(active is action, (action.text(), action.isEnabled(), menu.actionGeometry(action).getRect(),
+                                     menu.size(), active.text() if active else None, hit.text() if hit else None))
+        def pixel(action):
+            rect = menu.actionGeometry(action)
+            img = menu.grab().toImage()
+            scale = img.devicePixelRatio()
+            return img.pixelColor(round((rect.left() + 8) * scale), round(rect.center().y() * scale)).name()
+        hover(second)
+        plain, hot = pixel(first), pixel(second)
+        hover(first)
+        check(pixel(first) != plain and pixel(second) != hot, (plain, hot, pixel(first), pixel(second)))
+        hover(second)
+        check(pixel(first) == plain)
 
     def check_tool_and_alias(self):
         errors = []
@@ -434,6 +479,10 @@ class Probe(mobase.IPlugin):
         self.drag(p, d)
         check(self.section("对话")["children"][-1]["id"] == p[2:])
         check(self.order() == MODS)
+        self.menu(d, "折叠所有")
+        check({d[2:], p[2:]} <= self.ui.closed)
+        self.menu(d, "展开所有")
+        check(not self.ui.closed)
         self.click(self.point("m:Other"))
         settle()
         W.QApplication.sendEvent(self.viewport, C.QEvent(C.QEvent.Type.Leave))
@@ -475,8 +524,27 @@ class Probe(mobase.IPlugin):
         self.menu(d, "新建子分隔符", "补丁")
         empty = "g:" + self.section("对话")["children"][-1]["id"]
         check(empty != p)
+        self.menu(empty, "折叠其他")
+        check(p[2:] in self.ui.closed and d[2:] not in self.ui.closed and empty[2:] not in self.ui.closed)
+        self.menu(empty, "展开所有")
         self.menu(empty, "新建子分隔符", "三级示例")
         grandchild = self.ui.group_selection
+        self.menu(d, "新建子分隔符", "同级乙")
+        sibling = self.ui.group_selection
+        self.menu(p, "新建子分隔符", "其他分支")
+        other = self.ui.group_selection
+        self.ui.toggle(grandchild)
+        self.ui.toggle(other)
+        before = self.plugin.path.read_bytes()
+        self.menu(empty, "折叠本级")
+        check(self.ui.closed == {empty[2:], sibling[2:], grandchild[2:], other[2:]}, self.ui.closed)
+        self.menu(sibling, "展开本级")
+        check(self.ui.closed == {grandchild[2:], other[2:]}, self.ui.closed)
+        self.menu(grandchild, "展开本级")
+        check(self.ui.closed == {other[2:]} and self.plugin.path.read_bytes() == before)
+        self.record("sibling-fold-and-menu-hover", True)
+        self.menu(sibling, "移除", "保留内容")
+        self.menu(other, "移除", "保留内容")
         self.set_rainbow(d, True, "both")
         actual = [self.band_color(k) for k in (d, empty, p, grandchild)]
         check(actual == ["#973f55", "#3269a5", "#3269a5", "#8e713d"], actual)
@@ -520,6 +588,8 @@ class Probe(mobase.IPlugin):
         self.set_rainbow(d, True, "both")
         check(self.view.model() is model and self.view.selectionModel() is selection)
         check(set(Path(self.host.modsPath()).iterdir()) == folders)
+        self.ui.toggle(d)
+        check(d[2:] in self.ui.closed)
 
     def edit_priority(self, name, priority):
         idx = self.index(name).siblingAtColumn(self.ui.prio_column)
@@ -600,7 +670,7 @@ class Probe(mobase.IPlugin):
         self.menu("m:Smart Talk", "一键导入")
         imported = self.section("Existing")
         check(json.loads(layout_path.read_bytes())["version"] == 3)
-        check(imported["children"] == ["Existing_separator", "Native member"], imported)
+        check(imported["children"] == ["Existing_separator", "Native member", "Smart Talk Addon"], imported)
         check(imported.get("color") == "#ff356b76", imported)
         key = "g:" + imported["id"]
         check("m:Existing_separator" not in self.ui.locations and self.ui.hit(self.point(key)) == key)
@@ -644,6 +714,8 @@ class Probe(mobase.IPlugin):
 
     def profiles(self):
         primary = self.layout()
+        dialog = "g:" + self.section("对话")["id"]
+        self.ui.toggle(dialog)
         combo = self.main.findChild(W.QComboBox, "profileBox")
         for name in ["Secondary", "Primary"]:
             i = combo.findText(name)
@@ -657,6 +729,8 @@ class Probe(mobase.IPlugin):
             settle(400)
             if name == "Secondary":
                 check(all(self.mods.getMod(n) is None for n in ("Removal A", "Removal B")))
+                check("s1" not in self.ui.closed and "s2" not in self.ui.closed, "new profile starts open")
+                self.ui.toggle("g:s1")
                 groups = [n for n in self.layout() if isinstance(n, dict)]
                 check(
                     [(g["name"], g["id"], g["children"]) for g in groups]
@@ -669,13 +743,15 @@ class Probe(mobase.IPlugin):
                 check(self.plugin.action("import", []), self.plugin.last_error)
                 edit.clear()
                 settle(350)
-                check(self.section("Empty")["children"] == ["Native member", "Empty_separator"])
+                check(self.section("Empty")["children"] == ["Native member", "Smart Talk Addon", "Empty_separator"])
                 key = "g:" + self.section("Empty")["id"]
                 check(self.ui.rect(key).bottom() < self.ui.rect("m:Native member").top())
                 self.view.sortByColumn(9, Qt.SortOrder.AscendingOrder)
                 settle(300)
             else:
                 check(self.layout() == primary)
+                check(dialog[2:] in self.ui.closed and "s1" not in self.ui.closed, "profile-specific folds")
+                self.ui.toggle(dialog)
         self.record("profile-switch-migration", True)
 
     def verify_native_controls(self):
@@ -729,9 +805,81 @@ class Probe(mobase.IPlugin):
         settle(450)
         check(self.index("Smart Talk").isValid() and "Patch A" not in self.ui.indexes)
         edit.clear()
+        settle(200)
+        heading = "g:" + self.section("对话")["id"]
+        self.ui.toggle(heading)
+        for query in ("智能", "对话 tALk", "智能|Other"):
+            edit.setText(query)
+            settle(350)
+            check("Smart Talk" in self.ui.indexes and self.ui.rect("m:Smart Talk").height() > 0,
+                  (query, self.ui.indexes.keys(), self.plugin.last_error))
+            check(("Other" in self.ui.indexes) == ("Other" in query) and "Patch A" not in self.ui.indexes)
+            check("Smart Talk Addon" not in self.ui.indexes, "alias matched a different, similarly named mod")
+            check(edit.text() == query)
+        filters = self.main.findChild(W.QTreeWidget, "filters")
+        active, = filters.findItems("<Active>", Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive, 1)
+        filters.setCurrentItem(active)
+        def next_filter_state():
+            W.QApplication.sendEvent(filters, G.QKeyEvent(C.QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier))
+            settle(350)
+        next_filter_state()
+        check("Smart Talk" in self.ui.indexes and "Other" not in self.ui.indexes, "alias plus Active")
+        next_filter_state()
+        check("Smart Talk" not in self.ui.indexes and "Other" in self.ui.indexes, "alias plus inverted Active")
+        next_filter_state()
+        edit.setText("智能")
         settle(350)
+        self.check_alias_match_actions()
+        self.view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        settle(300)
+        match, collision = self.index("Smart Talk"), self.index("Smart Talk Addon")
+        check(self.view.visualRect(match).height() > 0 and self.view.isRowHidden(collision.row(), collision.parent()))
+        self.view.selectAll()
+        check("m:Smart Talk Addon" not in self.ui.selected())
+        self.view.selectionModel().clear()
+        self.view.sortByColumn(9, Qt.SortOrder.AscendingOrder)
+        settle(300)
+        self.menu("m:Smart Talk", "设置模组别名", "替换别名")
+        settle(250)
+        check("Smart Talk" not in self.ui.indexes, "alias edit invalidates old result")
+        edit.setText("替换")
+        settle(350)
+        self.menu("m:Smart Talk", "设置模组别名", "智能对话")
+        self.record("alias-filter", ["substring", "mixed terms", "OR", "Active", "renamed"])
+        edit.clear()
+        settle(350)
+        check(heading[2:] in self.ui.closed and self.ui.rect("m:Smart Talk").height() == 0)
+        self.ui.toggle(heading)
         self.check_conflict()
         self.record("native-alias-checkbox-info-filter", labels[0])
+
+    def check_alias_match_actions(self):
+        def confirmed(dialog):
+            check(isinstance(dialog, W.QMessageBox) and "1" in dialog.text(), "exact bulk count")
+            dialog.button(W.QMessageBox.StandardButton.Yes).click()
+        self.menu("m:Smart Talk", "Disable all matching mods", confirmed)
+        settle(400)
+        check(not self.mods.state("Smart Talk") & mobase.ModState.ACTIVE)
+        check(bool(self.mods.state("Smart Talk Addon") & mobase.ModState.ACTIVE), "unmatched mod was disabled")
+        self.menu("m:Smart Talk", "Enable all matching mods", confirmed)
+        settle(400)
+        check(bool(self.mods.state("Smart Talk") & mobase.ModState.ACTIVE))
+        output = []
+        def capture():
+            preview = W.QApplication.activeModalWidget()
+            if preview is not None:
+                editor = preview.findChild(W.QTextEdit, "textEdit")
+                output.append(editor.toPlainText() if editor else "")
+                preview.close()
+        def visible_csv(dialog):
+            visible = next(b for b in dialog.findChildren(W.QRadioButton) if "visible" in b.text().lower())
+            visible.click()
+            next(b for b in dialog.findChildren(W.QCheckBox) if b.text() == "Mod_Priority").setChecked(False)
+            C.QTimer.singleShot(150, capture)
+            dialog.accept()
+        self.menu("m:Smart Talk", "Export to csv", visible_csv)
+        check(len(output) == 1 and "Smart Talk" in output[0] and "Smart Talk Addon" not in output[0]
+              and "#Mod_Priority" not in output[0], output)
 
     def check_conflict(self):
         self.check_winner("Patch A")

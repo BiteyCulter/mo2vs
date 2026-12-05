@@ -90,6 +90,19 @@ class Organizer:
     def onPluginDisabled(self,name,fn):self.callbacks["disable"]=fn
 
 class Core(unittest.TestCase):
+    def test_alias_terms_use_native_remainder_and_not_name_prefixes(self):
+        aliases = {"Smart Talk": "智能对话", "Other": "对话补丁", "Smart Talk Addon": ""}
+        self.assertEqual(p.alias_queries("对话 tALk||Other", aliases, aliases.get),
+                         {"tALk": {"Smart Talk", "Other"}})
+        self.assertEqual(p.alias_queries("智能对话(Smart Talk)", aliases, aliases.get), {"": {"Smart Talk"}})
+        self.assertFalse(p.alias_queries("smart talk", aliases, aliases.get))
+        self.assertEqual(p.alias_queries("智能;补丁", aliases, aliases.get), {"": {"Smart Talk", "Other"}})
+
+    def test_alias_visible_csv_preserves_native_columns_and_quoting(self):
+        data = '"#Mod_Priority","#Mod_Name","#Note"\n"0004","Talk","a, b\nline"\n"0005","Talk Addon","other"\n'
+        self.assertEqual(p.matching_csv(data, {4}, False), data[:data.index('"0005"')])
+        self.assertEqual(p.matching_csv(data, {4}, True), '"#Mod_Name","#Note"\n"Talk","a, b\nline"\n')
+
     def test_palette_format(self):
         colors = {11: "#80224488", 1: "#123456"}
         data = json.loads(p.palette_text(colors))

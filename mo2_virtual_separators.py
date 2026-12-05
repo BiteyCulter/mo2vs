@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from dataclasses import dataclass, field
 import copy
+import csv
 import json
 import logging
 import re
@@ -18,6 +19,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 PLUGIN = "Virtual Separators and Aliases"
 TITLE = "虚拟分隔符与别名"
 LAYOUT_FILE = "virtual-separators.json"
+FOLD_FILE = "virtual-separators-view.ini"
 PALETTE_KEY = "separatorPalette"
 LEVEL_HUES = (214, 162, 38, 279, 12, 190)
 RAINBOW_COLORS = ("#b94e57", "#bd713b", "#ab923a", "#46855e", "#35898d", "#526fa8", "#875d9d")
@@ -492,15 +494,33 @@ def mix_colors(base, tint, fraction):
                           for a, b in zip(base.getRgb()[:3], tint.getRgb()[:3])))
 
 
+def luminance(color):
+    rgb = [v / 255 for v in color.getRgb()[:3]]
+    return sum(w * (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4)
+               for w, v in zip((0.2126, 0.7152, 0.0722), rgb))
+
+
 def readable_text(background, preferred):
-    def luminance(color):
-        rgb = [v / 255 for v in color.getRgb()[:3]]
-        return sum(w * (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4)
-                   for w, v in zip((0.2126, 0.7152, 0.0722), rgb))
     bg, fg = luminance(background), luminance(preferred)
     if max(bg + .05, fg + .05) >= 4.5 * min(bg + .05, fg + .05):
         return preferred
     return QtGui.QColor("black" if bg > .179 else "white")
+
+
+def style_context_menu(menu):
+    if menu.property("mo2vsHoverStyled"):
+        return
+    menu.ensurePolished()
+    palette = menu.palette()
+    base, accent = palette.window().color(), palette.highlight().color()
+    low, high = sorted((luminance(base), luminance(accent)))
+    if high + .05 < 2 * (low + .05):
+        accent = mix_colors(base, readable_text(base, palette.windowText().color()), .5)
+    ink = readable_text(accent, palette.highlightedText().color())
+    menu.setProperty("mo2vsHoverStyled", True)
+    menu.setMouseTracking(True)
+    menu.setStyleSheet(menu.styleSheet() + "\nQMenu::item:enabled:selected {"
+                       f"background: {accent.name()}; color: {ink.name()};" + "}")
 
 
 def level_background(palette, depth, custom=""):
@@ -1072,6 +1092,253 @@ class BandOverlay(W.QWidget):
             painter.drawEllipse(QtCore.QPoint(left + 2, y), 2, 2)
 
 
+def filter_segments(text):
+    return [part for part in re.split(r"\|\||OR|[|;]", text) if part]
+
+
+def alias_queries(text, names, alias_for):
+    """Let MO2 evaluate the AND terms that were not supplied by an alias."""
+    segments = [[(w, w.casefold()) for w in s.split(" ") if w] for s in filter_segments(text)]
+    queries = {}
+    for name in names:
+        alias = alias_for(name)
+        if alias:
+            original, label = name.casefold(), shown_name(alias, name).casefold()
+            for words in segments:
+                remaining = [word for word, folded in words if folded in original or folded not in label]
+                if len(remaining) < len(words):
+                    queries.setdefault(" ".join(remaining), set()).add(name)
+    return queries
+
+
+def matching_csv(text, priorities, remove_priority):
+    """Keep MO2's formatting and multiline fields in a visible-only export."""
+    lines = text.splitlines(keepends=True)
+    reader = csv.reader(lines)
+    output, start = [], 0
+    for number, fields in enumerate(reader):
+        record = "".join(lines[start:reader.line_num])
+        start = reader.line_num
+        if not fields:
+            continue
+        if number == 0 and fields[0] != "#Mod_Priority":
+            raise ValueError("无法识别 MO2 的导出优先级列。")
+        if number == 0 or int(fields[0]) in priorities:
+            output.append(record.partition(",")[2] if remove_priority else record)
+    return "".join(output)
+
+
+class AliasSearch(QtCore.QObject):
+    """Extend the host's text query while letting MO2 evaluate its other columns and criteria."""
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.edit = owner.plugin.main.findChild(W.QLineEdit, "modFilterEdit")
+        self.proxy = owner.view.model()
+        self.update_native = getattr(self.proxy, "updateFilter", None)
+        self.allowed = None
+        self.csv_preview = None
+        self.expanded = self.busy = False
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.sync)
+        if self.edit is not None and self.update_native is not None:
+            owner.listen(self.edit.textChanged, self.queue)
+            owner.listen(self.proxy.filterInvalidated, self.queue)
+            base = self.proxy
+            while isinstance(base, QtCore.QAbstractProxyModel) and base.sourceModel() is not None:
+                base = base.sourceModel()
+            for signal in (base.dataChanged, base.modelReset, base.rowsRemoved, base.rowsInserted):
+                owner.listen(signal, self.queue)
+            owner.listen(owner.view.header().sectionResized, self.column_changed)
+            self.queue()
+
+    def column_changed(self, column, old_size, new_size):
+        if bool(old_size) != bool(new_size):
+            self.queue()
+
+    def queue(self, *args):
+        if (not self.busy and self.update_native is not None and self.edit is not None
+                and (self.edit.text() or self.expanded)):
+            self.timer.start(0)
+
+    def names(self, ids):
+        result = set()
+        def visit(parent):
+            for row in range(self.proxy.rowCount(parent)):
+                idx = self.proxy.index(row, 0, parent)
+                number = idx.data(INDEX_ROLE)
+                if isinstance(number, int) and 0 <= number < len(ids):
+                    result.add(ids[number])
+                if self.proxy.hasChildren(idx):
+                    visit(idx)
+        visit(QtCore.QModelIndex())
+        return result
+
+    def sync(self):
+        plugin = self.owner.plugin
+        if self.busy or not plugin.enabled or self.edit is None or self.update_native is None:
+            return
+        text = self.edit.text()
+        self.busy = True
+        try:
+            previous = self.expanded
+            self.expanded, self.allowed = False, None
+            if previous:
+                self.update_native(text)
+            if not text.strip() or self.owner.view.isColumnHidden(0):
+                return
+            ids = list(plugin.mods.allMods())
+            queries = alias_queries(text, ids, plugin.alias)
+            if not queries:
+                return
+            native = self.names(ids)
+            hits = set()
+            for remaining, candidates in queries.items():
+                self.update_native(remaining or " ")
+                hits.update(candidates.intersection(self.names(ids)))
+            extra = hits - native
+            if not extra:
+                self.update_native(text)
+                return
+            # MO2's OR branches are substring searches. Restrict any collateral
+            # name/notes matches to the exact union of native and alias results.
+            alternatives = [" ".join(filter_segments(n)).strip() or " " for n in sorted(extra)]
+            self.update_native(";".join([text, *alternatives]))
+            wanted = native | hits
+            result = self.names(ids)
+            if not wanted.issubset(result):
+                self.update_native(" ")
+                result = self.names(ids)
+            if result - wanted:
+                self.allowed = wanted
+                self.correct_count()
+            self.expanded = True
+        except Exception as error:
+            self.allowed, self.expanded = None, False
+            self.update_native(text)
+            plugin.report(error)
+        finally:
+            self.busy = False
+            plugin.schedule()
+
+    def hidden_rows(self):
+        hidden = set()
+        if self.allowed is None:
+            return hidden
+        def keep(idx):
+            children = [keep(self.proxy.index(i, 0, idx)) for i in range(self.proxy.rowCount(idx))]
+            show = self.owner.name(idx) in self.allowed or any(children)
+            if not show:
+                ref = QtCore.QPersistentModelIndex(idx)
+                if ref in self.owner.own_hidden or not self.owner.view.isRowHidden(idx.row(), idx.parent()):
+                    hidden.add(ref)
+            return show
+        for row in range(self.proxy.rowCount()):
+            keep(self.proxy.index(row, 0))
+        return hidden
+
+    def correct_count(self):
+        counter = self.owner.plugin.main.findChild(W.QLCDNumber, "activeModsCounter")
+        if counter is not None:
+            plugin = self.owner.plugin
+            regular = [n for n in self.allowed if plugin.regular(plugin.mods.getMod(n))]
+            enabled = sum(bool(plugin.mods.state(n) & mobase.ModState.ACTIVE) for n in regular)
+            counter.display(enabled)
+            counter.setToolTip(f"本次筛选匹配 {len(regular)} 个普通 Mod，其中 {enabled} 个已启用。")
+
+    def restrict_selection(self, selected):
+        if self.allowed is not None and not self.busy:
+            selection = self.owner.view.selectionModel()
+            for span in selected:
+                for row in range(span.top(), span.bottom() + 1):
+                    idx = self.proxy.index(row, 0, span.parent())
+                    name = self.owner.name(idx)
+                    if name and name not in self.allowed:
+                        selection.select(idx, QtCore.QItemSelectionModel.SelectionFlag.Deselect |
+                                         QtCore.QItemSelectionModel.SelectionFlag.Rows)
+
+    def bulk_actions(self, menu):
+        # MO2 enumerates its proxy rather than checking QTreeView's hidden rows.
+        # Only replace the two bulk actions when a substring collision needs a mask.
+        if self.allowed is None or menu.metaObject().className() != "ModListGlobalContextMenu":
+            return
+        for enabled, label in ((True, "Enable all matching mods"), (False, "Disable all matching mods")):
+            text = QtCore.QCoreApplication.translate("ModListGlobalContextMenu", label)
+            original = next((a for a in menu.actions() if a.text() == text), None)
+            if original is None or not original.isVisible():
+                continue
+            action = QtGui.QAction(text, menu)
+            action.triggered.connect(lambda checked=False, enable=enabled: self.set_matching_active(enable))
+            menu.insertAction(original, action)
+            original.setVisible(False)
+
+    def set_matching_active(self, enabled):
+        plugin = self.owner.plugin
+        try:
+            plugin.require_current()
+            if self.allowed is None:
+                return
+            names = [n for n in plugin.order if n in self.allowed and plugin.regular(plugin.mods.getMod(n))
+                     and bool(plugin.mods.state(n) & mobase.ModState.ACTIVE) != enabled]
+            path, text = plugin.path, self.edit.text()
+            verb = "启用" if enabled else "停用"
+            if names and W.QMessageBox.question(plugin.main, "确认", f"{verb}筛选匹配的 {len(names)} 个 Mod？",
+                                                W.QMessageBox.StandardButton.Yes | W.QMessageBox.StandardButton.No,
+                                                W.QMessageBox.StandardButton.No) == W.QMessageBox.StandardButton.Yes:
+                if self.timer.isActive():
+                    self.timer.stop()
+                    self.sync()
+                plugin.require_current()
+                if plugin.path != path or self.edit.text() != text or not set(names).issubset(self.allowed or set()):
+                    raise RuntimeError("配置档或筛选结果已变化，请重试。")
+                plugin.mods.setActive(names, enabled)
+        except Exception as error:
+            plugin.report(error)
+
+    def export_dialog(self, dialog):
+        if self.csv_preview is not None and dialog.metaObject().className() == "SaveTextAsDialog":
+            priorities, extra = self.csv_preview
+            self.csv_preview = None
+            editor = dialog.findChild(W.QTextEdit, "textEdit")
+            if editor is not None:
+                try:
+                    filtered = matching_csv(editor.toPlainText(), priorities, extra)
+                except (ValueError, csv.Error):
+                    editor.clear()
+                    raise
+                editor.setPlainText(filtered)
+            return
+        if self.allowed is None:
+            return
+        def tr(text):
+            return QtCore.QCoreApplication.translate("ModListViewActions", text)
+        if dialog.windowTitle() != tr("Export to csv"):
+            return
+        visible = next((w for w in dialog.findChildren(W.QRadioButton)
+                        if w.text() == tr("All currently visible mods in the mod list")), None)
+        priority = next((w for w in dialog.findChildren(W.QCheckBox) if w.text() == tr("Mod_Priority")), None)
+        if visible and priority:
+            # MO2 builds the CSV after this dialog returns and presents the text in
+            # a second dialog before saving/copying. Priority identifies rows even
+            # if the user omitted the name and priority columns.
+            def accepted():
+                if visible.isChecked() and self.allowed is not None:
+                    self.csv_preview = ({self.owner.plugin.mods.priority(n) for n in self.allowed},
+                                        not priority.isChecked())
+                    priority.setChecked(True)
+                    QtCore.QTimer.singleShot(0, self.clear_csv_preview)
+            dialog.accepted.connect(accepted)
+
+    def clear_csv_preview(self):
+        self.csv_preview = None
+
+    def dispose(self):
+        self.timer.stop()
+        if self.expanded:
+            self.update_native(self.edit.text())
+
+
 class NativeList(QtCore.QObject):
     def __init__(self, plugin, view):
         super().__init__(view)
@@ -1090,6 +1357,9 @@ class NativeList(QtCore.QObject):
         self.active = self.desc = self.swallow_release = self.sending_release = False
         self.press = self.press_keys = self.drag_keys = self.drop_target = None
         self.closed = set()
+        self.fold_file = self.fold_settings = None
+        self.search_text, self.search_closed = "", set()
+        self.search_opened, self.native_search_choices = set(), set()
         self.unit = max(20, view.fontMetrics().height() + 6)
         self.step = max(16, view.indentation())
         self.prio_column = view.model().columnCount() - 2   # MO2 2.5.2: Priority immediately precedes Notes.
@@ -1117,6 +1387,7 @@ class NativeList(QtCore.QObject):
         self.mark_timer.setInterval(85)  # MO2 updates conflict markers on a 50 ms timer.
         self.mark_timer.timeout.connect(self.refresh_marks)
         self.signals = []
+        self.search = AliasSearch(self)
         model = view.model()
         while model is not None:
             self.listen(model.modelAboutToBeReset, self.model_resetting)
@@ -1129,8 +1400,8 @@ class NativeList(QtCore.QObject):
         self.esp_view = plugin.main.findChild(W.QTreeView, "espList")
         if self.esp_view and self.esp_view.selectionModel():
             self.listen(self.esp_view.selectionModel().selectionChanged, self.schedule_marks)
-        self.listen(view.expanded, plugin.schedule)
-        self.listen(view.collapsed, plugin.schedule)
+        self.listen(view.expanded, self.native_fold_changed)
+        self.listen(view.collapsed, self.native_fold_changed)
         if self.combo:
             self.listen(self.combo.currentIndexChanged, plugin.schedule)
         self.listen(view.horizontalScrollBar().valueChanged, self.update_overlay)
@@ -1255,13 +1526,63 @@ class NativeList(QtCore.QObject):
         self.context_keys = None
         self.cancel()
 
+    def native_fold_changed(self, idx):
+        if self.search_text and not self.search.busy and not self.plugin.busy:
+            parts = []
+            while idx.isValid():
+                parts.append((self.name(idx), str(idx.data())))
+                idx = idx.parent()
+            path = tuple(reversed(parts))
+            self.native_search_choices.add(path)
+            self.search_opened.discard(path)
+        self.plugin.schedule()
+
+    def expose_search_paths(self, searching, masked):
+        if not searching and not self.search_opened:
+            return
+        view, model = self.view, self.view.model()
+        # Automatic expansion during a search must not change MO2's own saved folds.
+        with QtCore.QSignalBlocker(view):
+            def visit(parent, path):
+                for row in range(model.rowCount(parent)):
+                    idx = model.index(row, 0, parent)
+                    if not model.hasChildren(idx):
+                        continue
+                    name = self.name(idx)
+                    key = path + ((name, str(idx.data())),)
+                    if searching:
+                        if (name not in self.source_keys and key not in self.native_search_choices
+                                and QtCore.QPersistentModelIndex(idx) not in masked
+                                and not view.isExpanded(idx)):
+                            self.search_opened.add(key)
+                            view.setExpanded(idx, True)
+                    elif key in self.search_opened:
+                        view.setExpanded(idx, False)
+                    visit(idx, key)
+            visit(QtCore.QModelIndex(), ())
+        if not searching:
+            self.search_opened.clear()
+
     def rebuild(self):
         view = self.view
         self.ids = list(self.plugin.mods.allMods())
         self.active = self.plugin.valid and (not self.combo or self.combo.currentIndex() == 0) and (
             view.header().sortIndicatorSection() == self.prio_column)
         self.desc = view.header().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
-        self.closed = self.plugin.folds.setdefault(self.plugin.path, set())
+        if self.plugin.valid and self.fold_file != self.plugin.path:
+            self.fold_file = self.plugin.path
+            self.search_closed.clear()
+            self.search_opened.clear()
+            self.native_search_choices.clear()
+            self.fold_settings = QtCore.QSettings(str(self.fold_file.with_name(FOLD_FILE)),
+                                                  QtCore.QSettings.Format.IniFormat)
+        self.closed = set()
+        text = self.search.edit.text().strip() if self.search.edit is not None else ""
+        if text != self.search_text:
+            self.search_text = text
+            self.search_closed.clear()
+            self.native_search_choices.clear()
+        masked = self.search.hidden_rows()
         self.rows, self.locations, self.indexes, self.groups, self.paths = {}, {}, {}, {}, {}
         self.free_headers = []
         self.source_keys = {}
@@ -1272,6 +1593,10 @@ class NativeList(QtCore.QObject):
                 key = key_for(child)
                 diagonal = first + sibling
                 if isinstance(child, Section):
+                    folded = (child.uid in self.search_closed if self.search_text else
+                              self.fold_settings and self.fold_settings.contains(self.fold_key(child.uid)))
+                    if folded:
+                        self.closed.add(child.uid)
                     if child.source and child.source in child.children:
                         mod = self.plugin.mods.getMod(child.source)
                         if mod is not None and mod.isSeparator():
@@ -1287,6 +1612,9 @@ class NativeList(QtCore.QObject):
                 sibling += 1
         if self.active:
             index_groups(self.plugin.root, 0, 0)
+        self.expose_search_paths(bool(text), masked)
+        if self.search.allowed is not None:
+            self.search.restrict_selection(view.selectionModel().selection())
         for ref in list(self.opened_sources):
             if not ref.isValid() or self.name(QtCore.QModelIndex(ref)) not in self.source_keys:
                 if ref.isValid():
@@ -1297,7 +1625,7 @@ class NativeList(QtCore.QObject):
             self.group_marks.clear()
             self.selected_parents.clear()
             self.hover_group = None
-            self.set_hidden(set())
+            self.set_hidden(masked)
             view.setUniformRowHeights(self.normal_uniform)
             if view.verticalScrollMode() != self.normal_scroll:
                 view.setVerticalScrollMode(self.normal_scroll)
@@ -1315,7 +1643,7 @@ class NativeList(QtCore.QObject):
                 if not idx.isValid():
                     continue
                 ref = QtCore.QPersistentModelIndex(idx)
-                if view.isRowHidden(i, parent) and ref not in self.own_hidden:
+                if ref in masked or (view.isRowHidden(i, parent) and ref not in self.own_hidden):
                     continue
                 name = self.name(idx)
                 if name is not None:
@@ -1327,7 +1655,7 @@ class NativeList(QtCore.QObject):
                     scan(idx)
 
         scan(QtCore.QModelIndex())
-        filtering = self.filter_button is not None and not self.filter_button.isHidden()
+        filtering = bool(text) or (self.filter_button is not None and not self.filter_button.isHidden())
         visible = set()
 
         def qualifies(group):
@@ -1378,7 +1706,7 @@ class NativeList(QtCore.QObject):
                 self.free_headers = pending
             for i, heading in enumerate(pending):
                 self.locations[heading] = (last, part, i)
-        hidden = set()
+        hidden = masked
         for name, row in self.rows.items():
             if not (row.body or row.before or row.after):
                 ref = self.indexes[name]
@@ -1464,6 +1792,8 @@ class NativeList(QtCore.QObject):
         W.QApplication.instance().removeEventFilter(self.menu_hook)
         for signal, fn in self.signals:
             signal.disconnect(fn)
+        self.search.dispose()
+        self.expose_search_paths(False, set())
         self.set_hidden(set())
         for ref in self.opened_sources:
             if ref.isValid():
@@ -1493,6 +1823,7 @@ class NativeList(QtCore.QObject):
                 and self.plugin.regular(self.plugin.mods.getMod(keys[0][2:])))
 
     def native_selection_changed(self, selected, deselected):
+        self.search.restrict_selection(selected)
         if self.group_selection and not selected.isEmpty():
             self.group_selection = None
         self.update_selected_parents()
@@ -1506,13 +1837,107 @@ class NativeList(QtCore.QObject):
         self.view.setFocus()
         self.overlay.update()
 
+    @staticmethod
+    def fold_key(uid):
+        return "collapsed/" + uid.encode("utf-8").hex()
+
+    def write_folds(self, updates):
+        if not updates:
+            return
+        if self.fold_settings is None or self.fold_file != self.plugin.current_path():
+            raise RuntimeError("配置档已切换，请重新选择分隔符。")
+        for uid, closed in updates.items():
+            key = self.fold_key(uid)
+            if closed:
+                self.fold_settings.setValue(key, True)
+            else:
+                self.fold_settings.remove(key)
+        self.fold_settings.sync()
+        if self.fold_settings.status() != QtCore.QSettings.Status.NoError:
+            raise OSError("无法保存当前配置档的折叠状态。")
+        if self.search_text:
+            self.search_closed.difference_update(uid for uid, closed in updates.items() if not closed)
+            self.search_closed.update(uid for uid, closed in updates.items() if closed)
+
     def toggle(self, key):
-        uid = key[2:]
-        if uid in self.closed:
-            self.closed.remove(uid)
-        else:
-            self.closed.add(uid)
+        self.plugin.require_current()
+        self.write_folds({key[2:]: key[2:] not in self.closed})
         self.rebuild()
+
+    def fold_branch(self, key, closed):
+        self.plugin.require_current()
+        self.write_folds({group.uid: closed for item, (group, _) in self.groups.items()
+                          if item == key or key in self.paths[item]})
+        self.rebuild()
+
+    def sibling_group_ids(self, key):
+        path = self.paths.get(key)
+        if not path or key not in self.groups:
+            return set()
+        parent = self.groups[path[-1]][0]
+        return {child.uid for child in parent.children if isinstance(child, Section)}
+
+    def fold_many(self, command, target=None, native=True):
+        self.plugin.require_current()
+        if not self.active:
+            return False
+        if command in ("collapse_level", "expand_level"):
+            siblings = self.sibling_group_ids(target)
+            if not siblings:
+                return False
+            self.write_folds(dict.fromkeys(siblings, command == "collapse_level"))
+            self.rebuild()
+            return True
+        native_branch = set()
+        if command == "others" and target not in self.groups:
+            ref = self.indexes.get(target[2:]) if target and target.startswith("m:") else None
+            if ref is not None and ref.isValid():
+                idx = QtCore.QModelIndex(ref)
+                model = self.view.model()
+                for i in range(model.rowCount(idx)):
+                    name = self.name(model.index(i, 0, idx))
+                    native_branch.update(self.paths.get("m:" + str(name), ()))
+            path = self.paths.get(target, ())
+            target = path[-1] if path else None
+        selected = self.selected()
+        previous_key = selected[0] if len(selected) == 1 else None
+        previous_path = self.paths.get(previous_key, ())
+        ancestors = self.paths.get(target, ())
+        native_branch.difference_update(ancestors)
+        native_branch.discard(target)
+        updates = {}
+        for key, (group, _) in self.groups.items():
+            if command == "others" and (target in self.paths[key] or key in native_branch):
+                continue  # Keep the target subtree's individual fold choices.
+            closed = command == "collapse" or (command == "others" and key != target and key not in ancestors)
+            updates[group.uid] = closed
+        self.write_folds(updates)
+        if native:
+            if command == "expand":
+                self.view.expandAll()
+            elif command == "collapse":
+                self.view.collapseAll()
+            elif target is not None:
+                # A native separator can host a virtual heading or one of its members.
+                keep = set()
+                for key in (target, *ancestors):
+                    if key in self.locations:
+                        keep.add(self.locations[key][0])
+                keep.update(leaves(self.groups[target][0]))
+                model = self.view.model()
+                for row in range(model.rowCount()):
+                    idx = model.index(row, 0)
+                    if not model.hasChildren(idx):
+                        continue
+                    needed = self.name(idx) in keep or any(
+                        self.name(model.index(i, 0, idx)) in keep for i in range(model.rowCount(idx)))
+                    self.view.setExpanded(idx, needed)
+        self.rebuild()
+        if previous_key and self.rect(previous_key).height() <= 0:
+            visible = next((key for key in reversed(previous_path) if key in self.locations), None)
+            if visible:
+                self.choose_group(visible)
+        return True
 
     def tail(self, key):
         while key in self.groups and key[2:] not in self.closed:
@@ -1665,6 +2090,9 @@ class NativeList(QtCore.QObject):
                 self.cancel()
                 return True
             if self.group_selection:
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and event.modifiers() == Qt.KeyboardModifier.ShiftModifier:
+                    self.fold_branch(self.group_selection, key == Qt.Key.Key_Left)
+                    return True
                 if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space, Qt.Key.Key_Left, Qt.Key.Key_Right):
                     group = self.group_selection
                     if key not in (Qt.Key.Key_Left, Qt.Key.Key_Right) or (
@@ -1756,7 +2184,10 @@ class NativeList(QtCore.QObject):
             elif press and press[1] in self.groups and self.hit(pos) == press[1]:
                 key = press[1]
                 if self.arrow_rect(self.groups[key][1], self.rect(key)).contains(pos):
-                    self.toggle(key)
+                    if event.modifiers() == Qt.KeyboardModifier.ShiftModifier:
+                        self.fold_branch(key, key[2:] not in self.closed)
+                    else:
+                        self.toggle(key)
             return swallow
         return False
 
@@ -1768,15 +2199,34 @@ class MenuHook(QtCore.QObject):
 
     def eventFilter(self, widget, event):
         try:
-            if event.type() != QtCore.QEvent.Type.Show or not isinstance(widget, W.QMenu):
+            if event.type() != QtCore.QEvent.Type.Show:
+                return False
+            if isinstance(widget, W.QDialog):
+                self.owner.search.export_dialog(widget)
+                return False
+            if not isinstance(widget, W.QMenu):
                 return False
             native = self.owner
             plugin = native.plugin
             if not plugin.valid:
                 return False
             menu_type = widget.metaObject().className()
+            if ((menu_type == "ModListContextMenu" and widget.parentWidget() is native.view)
+                    or menu_type == "ModListGlobalContextMenu"):
+                style_context_menu(widget)
+            keys = native.context_keys if native.context_keys is not None else native.selected()
+            if native.active and native.groups and menu_type in ("ModListContextMenu", "ModListGlobalContextMenu"):
+                # Extend the built-in tree commands without running their native half twice.
+                for op, source, label in (("expand", "Expand all", "展开所有"), ("collapse", "Collapse all", "折叠所有"),
+                                          ("others", "Collapse others", "折叠其他")):
+                    title = QtCore.QCoreApplication.translate(menu_type, source).replace("&", "")
+                    act = next((a for a in widget.actions() if a.text().replace("&", "") == title), None)
+                    if act is not None and not act.property("mo2vsFolds"):
+                        act.setProperty("mo2vsFolds", True)
+                        act.triggered.connect(lambda checked=False, op=op, k=keys: plugin.action(op, k, native_folds=False))
+                    elif act is None and menu_type == "ModListGlobalContextMenu" and op != "others":
+                        widget.addAction(label).triggered.connect(lambda checked=False, op=op: plugin.action(op, []))
             if menu_type == "ModListContextMenu" and widget.parentWidget() is native.view:
-                keys = native.context_keys if native.context_keys is not None else native.selected()
                 if native.can_alias(keys) and widget.findChild(QtGui.QAction, "virtualModAlias") is None:
                     rename = QtCore.QCoreApplication.translate(menu_type, "Rename Mod...").replace("&", "")
                     actions = widget.actions()
@@ -1791,6 +2241,10 @@ class MenuHook(QtCore.QObject):
                             widget.insertAction(actions[i + 1] if i + 1 < len(actions) else None, alias)
                             break
             elif menu_type == "ModListGlobalContextMenu":
+                if native.search.timer.isActive():
+                    native.search.timer.stop()
+                    native.search.sync()
+                native.search.bulk_actions(widget)
                 # This menu is populated on aboutToShow, including for blank-space clicks.
                 texts = {QtCore.QCoreApplication.translate(menu_type, text).replace("&", "")
                          for text in ("Create separator above", "Create separator")}
@@ -1815,7 +2269,7 @@ class VirtualSeparators(mobase.IPluginTool):
         self.organizer = self.mods = self.main = self.ui = self.timer = None
         self.root, self.order, self.members = Section(), [], set()
         self.path = self.raw = None
-        self.folds, self.aliases, self.moved = {}, {}, set()
+        self.aliases, self.moved = {}, set()
         self.level_colors = {}
         self.highlight = Rainbow()
         self.palette_complete = False
@@ -1836,7 +2290,7 @@ class VirtualSeparators(mobase.IPluginTool):
         return "在 MO2 原生左栏管理无目录分隔符和模组别名，并同步当前配置档的真实优先级。"
 
     def version(self):
-        return mobase.VersionInfo(1, 3, 2)
+        return mobase.VersionInfo(1, 4, 1)
 
     def settings(self):
         return []
@@ -1923,6 +2377,8 @@ class VirtualSeparators(mobase.IPluginTool):
 
     def clear_cache(self, *args):
         self.aliases.clear()
+        if self.ui:
+            self.ui.search.queue()
         self.schedule()
 
     def record_move(self, name, old_priority, new_priority):
@@ -1983,7 +2439,7 @@ class VirtualSeparators(mobase.IPluginTool):
             self.schedule()
             raise RuntimeError("配置档或顺序已变化，请在更新后的列表上重试。")
 
-    def apply(self, root, moving=(), selected=None, uninstall=()):
+    def apply(self, root, moving=(), selected=None, uninstall=(), reveal=None):
         self.require_current()
         before = self.order
         removal = None
@@ -1999,6 +2455,11 @@ class VirtualSeparators(mobase.IPluginTool):
             self.root, self.raw, self.order = root, raw, list(leaves(root))
             self.members = set(self.order)
             if self.ui:
+                if reveal and (reveal in self.ui.closed or self.ui.fold_settings.contains(self.ui.fold_key(reveal))):
+                    try:
+                        self.ui.write_folds({reveal: False})
+                    except (OSError, RuntimeError) as error:
+                        self.report(error)
                 self.ui.rebuild()
                 if selected and selected.startswith("g:") and selected in self.ui.locations:
                     self.ui.choose_group(selected)
@@ -2025,9 +2486,8 @@ class VirtualSeparators(mobase.IPluginTool):
         moving = move_in_tree(root, keys, dest, where)
         if encode_layout(root) == encode_layout(self.root):
             return False
-        if where in ("inside", "inside_first") and dest:
-            self.folds.setdefault(self.path, set()).discard(dest[2:])
-        return self.apply(root, moving, keys[0])
+        reveal = dest[2:] if dest and where in ("inside", "inside_first") else None
+        return self.apply(root, moving, keys[0], reveal=reveal)
 
     def alias(self, name):
         if name not in self.aliases:
@@ -2233,10 +2693,12 @@ class VirtualSeparators(mobase.IPluginTool):
             # Rebuild native indexes from disk before anyone reads profile priorities.
             self.organizer.refresh(False)
 
-    def action(self, which, keys):
+    def action(self, which, keys, *, native_folds=True):
         try:
             if which == "palette":
                 return self.open_palette() if self.enabled else False
+            if which in ("expand", "collapse", "others", "collapse_level", "expand_level"):
+                return self.ui.fold_many(which, keys[0] if len(keys) == 1 else None, native=native_folds)
             self.require_current()
             if which == "import":
                 return self.import_native()
@@ -2266,8 +2728,6 @@ class VirtualSeparators(mobase.IPluginTool):
                     return False
                 result = insert_section(root, keys, title.strip(), which == "child",
                                         lambda n: self.mods.getMod(n).isSeparator())
-                if which == "child":
-                    self.ui.closed.discard(node.uid)
             elif which == "name" and isinstance(node, Section):
                 title, ok = W.QInputDialog.getText(self.main, "重命名虚拟分隔符", "名称", text=node.title)
                 if not ok or not title.strip():
@@ -2284,6 +2744,7 @@ class VirtualSeparators(mobase.IPluginTool):
                 if not self.mods.getMod(node).setPluginSetting(PLUGIN, "alias", value.strip()):
                     raise RuntimeError("MO2 未能保存模组别名。")
                 self.aliases[node] = value.strip()
+                self.ui.search.queue()
                 self.ui.view.viewport().update()
                 return True
             else:
@@ -2296,7 +2757,7 @@ class VirtualSeparators(mobase.IPluginTool):
                     self.ui.combo.setCurrentIndex(0)
                 self.ui.view.sortByColumn(self.ui.prio_column, Qt.SortOrder.AscendingOrder)
                 self.refresh()
-            return self.apply(root, selected=result)
+            return self.apply(root, selected=result, reveal=node.uid if which == "child" else None)
         except Exception as error:
             self.report(error)
             return False
@@ -2313,6 +2774,16 @@ class VirtualSeparators(mobase.IPluginTool):
                     actions.append(("reset_level_color", "恢复本级默认底色"))
         for which, label in actions:
             menu.addAction(label).triggered.connect(lambda checked=False, op=which: self.action(op, keys))
+        if group:
+            menu.addSeparator()
+            siblings = self.ui.sibling_group_ids(keys[0])
+            if siblings:
+                expand = siblings.issubset(self.ui.closed)
+                op = "expand_level" if expand else "collapse_level"
+                menu.addAction("展开本级" if expand else "折叠本级").triggered.connect(
+                    lambda checked=False, op=op: self.action(op, keys))
+            for op, label in (("expand", "展开所有"), ("collapse", "折叠所有"), ("others", "折叠其他")):
+                menu.addAction(label).triggered.connect(lambda checked=False, op=op: self.action(op, keys))
         menu.addSeparator()
         menu.addAction("分隔符配色设置…").triggered.connect(lambda: self.action("palette", []))
         menu.addAction("一键导入本配置档的原版分隔符").triggered.connect(lambda: self.action("import", []))
@@ -2320,6 +2791,7 @@ class VirtualSeparators(mobase.IPluginTool):
     def menu(self, keys, point):
         menu = W.QMenu(self.main)
         self.fill_menu(menu, keys)
+        style_context_menu(menu)
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(point)
 
