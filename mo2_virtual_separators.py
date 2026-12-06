@@ -22,6 +22,8 @@ TITLE = "虚拟分隔符与别名"
 LAYOUT_FILE = "virtual-separators.json"
 FOLD_FILE = "virtual-separators-view.ini"
 PALETTE_KEY = "separatorPalette"
+SEND_NAVIGATION_KEY = "sendNavigation"
+SEND_NAVIGATION = {"stay": "保持当前位置", "mod": "定位到发送的 Mod", "separator": "定位到目标分隔符"}
 LEVEL_HUES = (214, 162, 38, 279, 12, 190)
 RAINBOW_COLORS = ("#b94e57", "#bd713b", "#ab923a", "#46855e", "#35898d", "#526fa8", "#875d9d")
 RAINBOW_MODES = {"horizontal": "横向 · 同级顺序", "vertical": "纵向 · 嵌套深度", "both": "横纵同时"}
@@ -870,10 +872,10 @@ class PaletteDialog(W.QDialog):
         self.depths = set(range(len(LEVEL_HUES)))
         if plugin.ui:
             self.depths.update(depth for _, depth in plugin.ui.groups.values())
-        self.setWindowTitle("分隔符配色设置")
+        self.setWindowTitle("分隔符设置")
         self.resize(540, 540)
         outer = W.QVBoxLayout(self)
-        scope = W.QLabel("配色适用于此 MO2 实例的所有配置档。点击「确定」应用修改。")
+        scope = W.QLabel("设置适用于此 MO2 实例的所有配置档。点击「确定」应用修改。")
         scope.setWordWrap(True)
         outer.addWidget(scope)
         self.tabs = W.QTabWidget()
@@ -901,6 +903,14 @@ class PaletteDialog(W.QDialog):
         layout.addWidget(self.preview)
         self.rainbow = RainbowPanel(plugin, plugin.highlight, self.swatch)
         self.tabs.addTab(self.rainbow, "彩虹高亮")
+        behavior = W.QWidget()
+        form = W.QFormLayout(behavior)
+        self.send_navigation = W.QComboBox()
+        for key, label in SEND_NAVIGATION.items():
+            self.send_navigation.addItem(label, key)
+        self.send_navigation.setCurrentIndex(self.send_navigation.findData(plugin.send_navigation()))
+        form.addRow("发送到分隔符后", self.send_navigation)
+        self.tabs.addTab(behavior, "发送行为")
         footer = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
         self.import_button = footer.addButton("导入方案…", W.QDialogButtonBox.ButtonRole.ActionRole)
         self.export_button = footer.addButton("导出方案…", W.QDialogButtonBox.ButtonRole.ActionRole)
@@ -1003,8 +1013,11 @@ class PaletteDialog(W.QDialog):
             highlight = self.rainbow.value()
             if self.colors != self.original or highlight != self.original_highlight:
                 self.plugin.save_palette(self.colors, highlight)
+            mode = self.send_navigation.currentData()
+            if mode != self.plugin.send_navigation():
+                self.plugin.organizer.setPersistent(PLUGIN, SEND_NAVIGATION_KEY, mode, True)
         except Exception as error:
-            W.QMessageBox.warning(self, "保存配色失败", str(error))
+            W.QMessageBox.warning(self, "保存设置失败", str(error))
             return
         super().accept()
 
@@ -1464,6 +1477,7 @@ class NativeList(QtCore.QObject):
         self.rows, self.locations, self.indexes, self.groups, self.paths = {}, {}, {}, {}, {}
         self.ids, self.free_headers = [], []
         self.free_offset, self.context_keys = 0, None
+        self.pending_send = None
         self.own_hidden = set()
         self.group_selection = None
         self.hover_group = None
@@ -1514,6 +1528,9 @@ class NativeList(QtCore.QObject):
                 self.listen(sig, plugin.schedule)
             model = model.sourceModel() if isinstance(model, QtCore.QAbstractProxyModel) else None
         self.listen(view.header().sortIndicatorChanged, plugin.schedule)
+        self.listen(view.header().sortIndicatorChanged, self.cancel_send_navigation)
+        if self.search.edit is not None:
+            self.listen(self.search.edit.textChanged, self.cancel_send_navigation)
         self.listen(view.selectionModel().selectionChanged, self.native_selection_changed)
         self.esp_view = plugin.main.findChild(W.QTreeView, "espList")
         if self.esp_view and self.esp_view.selectionModel():
@@ -1522,8 +1539,10 @@ class NativeList(QtCore.QObject):
         self.listen(view.collapsed, self.native_fold_changed)
         if self.combo:
             self.listen(self.combo.currentIndexChanged, plugin.schedule)
+            self.listen(self.combo.currentIndexChanged, self.cancel_send_navigation)
         self.listen(view.horizontalScrollBar().valueChanged, self.update_overlay)
         self.listen(view.verticalScrollBar().valueChanged, self.update_overlay)
+        self.listen(view.verticalScrollBar().actionTriggered, self.cancel_send_navigation)
         view.installEventFilter(self)
         view.viewport().installEventFilter(self)
         self.menu_hook = MenuHook(self)
@@ -1853,6 +1872,8 @@ class NativeList(QtCore.QObject):
         if not ref or not ref.isValid():
             return QtCore.QRect()
         geometry = self.view.visualRect(QtCore.QModelIndex(ref))
+        if geometry.isEmpty():
+            return QtCore.QRect()
         row = self.rows[name]
         top = geometry.top()
         if part == "body":
@@ -1867,6 +1888,123 @@ class NativeList(QtCore.QObject):
         header = self.view.header()
         x = max(0, min(self.view.viewport().width() // 2, header.length() - header.offset() - 1))
         return self.view.indexAt(QtCore.QPoint(x, y))
+
+    def send_origin(self, moving):
+        # Keep a stationary visible row at its pixel offset even if a moved row above it disappears.
+        bar = self.view.verticalScrollBar()
+        y = 0
+        while y < self.view.viewport().height():
+            key = self.hit(QtCore.QPoint(0, y))
+            if key in self.locations:
+                rect = self.rect(key)
+            else:
+                idx = self.row_at(y)
+                name = self.name(idx)
+                if not idx.isValid():
+                    break
+                key = key_for(name) if name in self.plugin.members else None
+                rect = self.view.visualRect(idx)
+            if key and key not in moving:
+                return key, rect.top(), bar.value()
+            y = max(y + 1, rect.bottom() + 1)
+        return None, 0, bar.value()
+
+    def send_row(self, key, expand=False):
+        """Resolve a fresh view index and the exact band/body after a model reset."""
+        missing = QtCore.QModelIndex(), QtCore.QRect()
+        if key in self.locations:
+            ref = self.indexes.get(self.locations[key][0])
+            return (QtCore.QModelIndex(ref) if ref else QtCore.QModelIndex()), self.rect(key)
+        if not key.startswith("m:") or key[2:] not in self.ids:
+            return missing
+        model = self.view.model()
+        hits = model.match(model.index(0, 0), INDEX_ROLE, self.ids.index(key[2:]), 1,
+                           Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive)
+        if not hits:
+            return missing
+        idx = hits[0]
+        ancestors = []
+        node = idx
+        while node.isValid():
+            if self.view.isRowHidden(node.row(), node.parent()):
+                return missing
+            node = node.parent()
+            if node.isValid() and not self.view.isExpanded(node):
+                ancestors.append(node)
+        if ancestors:
+            if not expand:
+                return missing
+            for ancestor in reversed(ancestors):
+                self.view.expand(ancestor)
+            self.rebuild()
+        if self.groups:
+            return idx, self.rect(key)
+        return idx, self.view.visualRect(idx)
+
+    def select_send_destination(self, key, idx, remaining):
+        if key.startswith("g:"):
+            self.choose_group(key)
+            return
+        rows = QtCore.QItemSelection(idx, idx)
+        for other in remaining:
+            member, rect = self.send_row(other)
+            if member.isValid() and not rect.isEmpty():
+                rows.select(member, member)
+        selection = self.view.selectionModel()
+        flags = QtCore.QItemSelectionModel.SelectionFlag
+        self.group_selection = None
+        selection.select(rows, flags.ClearAndSelect | flags.Rows)
+        selection.setCurrentIndex(idx, flags.NoUpdate)
+
+    def cancel_send_navigation(self, *args):
+        self.pending_send = None
+
+    def after_send(self, origin, destinations):
+        plugin, path, layout = self.plugin, self.plugin.path, self.plugin.raw
+        ticket = self.pending_send = object()
+
+        def position():
+            if self.pending_send is not ticket or plugin.ui is not self or not plugin.valid:
+                return
+            self.pending_send = None
+            try:
+                if plugin.current_path() != path:
+                    return
+                plugin.refresh()
+                if not plugin.valid or plugin.raw != layout:
+                    return
+                bar = self.view.verticalScrollBar()
+                for i, key in enumerate(destinations):
+                    idx, rect = self.send_row(key, expand=True)
+                    if not rect.isEmpty():
+                        self.select_send_destination(key, idx, destinations[i + 1:])
+                        idx, rect = self.send_row(key)
+                        self.position_send_row(idx, rect, (self.view.viewport().height() - rect.height()) // 2)
+                        return
+                key, top, previous = origin
+                if key:
+                    idx, rect = self.send_row(key)
+                    if not rect.isEmpty():
+                        self.position_send_row(idx, rect, top)
+                        return
+                bar.setValue(previous)
+            except (RuntimeError, ValueError) as error:
+                plugin.report(error)
+
+        # MO2 can rebuild the priority proxy asynchronously. Never retain an index across refresh(True).
+        plugin.organizer.onNextRefresh(lambda: QtCore.QTimer.singleShot(0, position), True)
+
+    def position_send_row(self, idx, rect, top):
+        bar = self.view.verticalScrollBar()
+        if self.free_headers:
+            limit = max(0, len(self.free_headers) * self.unit - self.view.viewport().height())
+            self.free_offset = max(0, min(limit, self.free_offset + rect.top() - top))
+            self.overlay.update()
+        elif self.view.verticalScrollMode() == W.QAbstractItemView.ScrollMode.ScrollPerPixel:
+            bar.setValue(bar.value() + rect.top() - top)
+        elif idx.isValid():
+            self.view.scrollTo(idx, W.QAbstractItemView.ScrollHint.PositionAtTop)
+            bar.setValue(bar.value() + (self.view.visualRect(idx).top() - top) // max(1, rect.height()))
 
     def headers_in_view(self, area):
         if self.free_headers:
@@ -2161,6 +2299,8 @@ class NativeList(QtCore.QObject):
     def handle(self, watched, event):
         kind = event.type()
         E = QtCore.QEvent.Type
+        if self.pending_send is not None and kind in (E.MouseButtonPress, E.Wheel, E.KeyPress, E.ContextMenu):
+            self.cancel_send_navigation()
         if watched is self.view.viewport():
             if kind in (E.MouseMove, E.HoverEnter, E.HoverMove):
                 on_header = self.update_hover(event.position().toPoint())
@@ -2349,8 +2489,7 @@ class MenuHook(QtCore.QObject):
                     elif act is None and menu_type == "ModListGlobalContextMenu" and op != "others":
                         widget.addAction(label).triggered.connect(lambda checked=False, op=op: plugin.action(op, []))
             if menu_type == "ModListContextMenu" and widget.parentWidget() is native.view:
-                if any(isinstance(node, Section) for node in plugin.root.children):
-                    self.extend_send_menu(widget, keys)
+                self.extend_send_menu(widget, keys)
                 if native.can_alias(keys) and widget.findChild(QtGui.QAction, "virtualModAlias") is None:
                     rename = QtCore.QCoreApplication.translate(menu_type, "Rename Mod...").replace("&", "")
                     actions = widget.actions()
@@ -2431,7 +2570,7 @@ class VirtualSeparators(mobase.IPluginTool):
         return "在 MO2 原生左栏管理无目录分隔符和模组别名，并同步当前配置档的真实优先级。"
 
     def version(self):
-        return mobase.VersionInfo(1, 4, 2)
+        return mobase.VersionInfo(1, 4, 3)
 
     def settings(self):
         return []
@@ -2443,7 +2582,7 @@ class VirtualSeparators(mobase.IPluginTool):
         return TITLE
 
     def tooltip(self):
-        return "打开分隔符配色设置"
+        return "打开分隔符设置"
 
     def icon(self):
         return QtGui.QIcon()
@@ -2513,6 +2652,7 @@ class VirtualSeparators(mobase.IPluginTool):
         self.moved.clear()
         if self.ui:
             self.ui.cancel()
+            self.ui.cancel_send_navigation()
             self.ui.group_selection = None
         self.clear_cache()
 
@@ -2630,6 +2770,10 @@ class VirtualSeparators(mobase.IPluginTool):
         reveal = (dest[2:],) if dest and where in ("inside", "inside_first") else ()
         return self.apply(root, moving, keys[0], reveal=reveal)
 
+    def send_navigation(self):
+        mode = self.organizer.persistent(PLUGIN, SEND_NAVIGATION_KEY, "stay")
+        return mode if mode in SEND_NAVIGATION else "stay"
+
     def send_to_separator(self, keys):
         checkpoint = (self.path, self.raw, self.order)
         descending = self.ui.view.header().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
@@ -2644,12 +2788,22 @@ class VirtualSeparators(mobase.IPluginTool):
             raise RuntimeError("配置档或分组已变化，请重新选择发送目标。")
         root = copy.deepcopy(self.root)
         moving = send_members(root, keys, target, native, descending)
-        reveal = choices[target][1]
-        if encode_layout(root) != self.raw:
-            return self.apply(root, moving, reveal=reveal)
-        if reveal:
+        mode = self.send_navigation()
+        origin = self.ui.send_origin(keys)
+        reveal = choices[target][1] if mode != "stay" else ()
+        if mode == "separator" and target.startswith("g:"):
+            reveal = reveal[:-1]
+        if encode_layout(root) != encode_layout(self.root):
+            self.apply(root, moving, reveal=reveal)
+        elif reveal:
             self.ui.reveal_groups(reveal)
             self.ui.rebuild()
+        destinations = ()
+        if mode == "mod":
+            destinations = tuple("m:" + name for name in (reversed(moving) if descending else moving))
+        elif mode == "separator":
+            destinations = (target,)
+        self.ui.after_send(origin, destinations)
         return True
 
     def alias(self, name):
@@ -2950,7 +3104,7 @@ class VirtualSeparators(mobase.IPluginTool):
             for op, label in (("expand", "展开所有"), ("collapse", "折叠所有"), ("others", "折叠其他")):
                 menu.addAction(label).triggered.connect(lambda checked=False, op=op: self.action(op, keys))
         menu.addSeparator()
-        menu.addAction("分隔符配色设置…").triggered.connect(lambda: self.action("palette", []))
+        menu.addAction("分隔符设置…").triggered.connect(lambda: self.action("palette", []))
         menu.addAction("一键导入本配置档的原版分隔符").triggered.connect(lambda: self.action("import", []))
 
     def menu(self, keys, point):

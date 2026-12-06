@@ -19,6 +19,11 @@ class Host(Organizer):
         self.model = model
         self.refreshed = 0
 
+    def onNextRefresh(self, callback, immediate):
+        assert immediate
+        callback()
+        return True
+
     def refresh(self, save_changes):
         assert save_changes
         self.refreshed += 1
@@ -113,6 +118,112 @@ class Dialogs(unittest.TestCase):
              p.Section("补丁","patch",["Patch A","Patch B"]),"Other"])
         self.plugin.apply(self.R)
         app.processEvents()
+
+    def long_send_layout(self):
+        headings = [p.Section(str(i), str(i)) for i in range(75)]
+        self.plugin.apply(p.Section(children=["Dialogue UI", "Smart Talk", *headings, "Patch A",
+                                              p.Section("Destination", "dest", ["Patch B"]), "Other"]))
+        QTest.qWait(75)
+
+    def test_send_jump_lands_on_moved_mod_after_refresh(self):
+        self.long_send_layout()
+        self.host.setPersistent(p.PLUGIN, "sendNavigation", "mod", True)
+        self.view.verticalScrollBar().setValue(0)
+        QTest.mouseClick(self.view.viewport(), Qt.MouseButton.LeftButton, pos=self.pt("m:Dialogue UI"))
+        with patch.object(p, "choose_send_target", return_value="g:dest"):
+            self.assertTrue(self.plugin.action("send", ["m:Dialogue UI"]))
+        QTest.qWait(160)
+        row = self.ui.rect("m:Dialogue UI")
+        self.assertTrue(self.view.viewport().rect().contains(row.center()), (row, self.view.viewport().rect()))
+        self.assertEqual(self.ui.selected(), ["m:Dialogue UI"])
+
+    def test_send_navigation_settings_require_ok_and_survive_reopening(self):
+        self.assertEqual(self.plugin.send_navigation(), "stay")
+        dialog = p.PaletteDialog(self.plugin)
+        self.assertEqual(dialog.send_navigation.count(), 3)
+        dialog.send_navigation.setCurrentIndex(dialog.send_navigation.findData("separator"))
+        dialog.reject()
+        self.assertEqual(self.plugin.send_navigation(), "stay")
+        dialog = p.PaletteDialog(self.plugin)
+        dialog.send_navigation.setCurrentIndex(dialog.send_navigation.findData("separator"))
+        dialog.accept()
+        self.assertEqual(p.PaletteDialog(self.plugin).send_navigation.currentData(), "separator")
+        self.assertNotIn((p.PLUGIN, p.PALETTE_KEY), self.host.preferences)
+
+    def test_send_stay_restores_stationary_heading_after_delayed_host_scroll(self):
+        self.long_send_layout()
+        bar = self.view.verticalScrollBar()
+        bar.setValue(28 * self.ui.unit + 5)
+        anchor = self.ui.hit(QtCore.QPoint(10, 0))
+        top = self.ui.rect(anchor).top()
+        self.ui.toggle("g:dest")
+        pending = []
+        with patch.object(self.host, "onNextRefresh", side_effect=lambda cb, now: pending.append(cb)), \
+             patch.object(p, "choose_send_target", return_value="g:dest"):
+            self.assertTrue(self.plugin.action("send", ["m:Dialogue UI"]))
+        bar.setValue(bar.maximum())
+        pending.pop()()
+        QTest.qWait(80)
+        self.assertEqual(self.ui.rect(anchor).top(), top)
+        self.assertIn("dest", self.ui.closed)
+
+    def test_send_heading_resolves_band_in_descending_view_and_keeps_its_fold(self):
+        self.long_send_layout()
+        self.view.sortByColumn(9, Qt.SortOrder.DescendingOrder)
+        QTest.qWait(80)
+        self.ui.toggle("g:dest")
+        self.view.verticalScrollBar().setValue(self.view.verticalScrollBar().maximum())
+        self.host.setPersistent(p.PLUGIN, "sendNavigation", "separator", True)
+        with patch.object(p, "choose_send_target", return_value="g:dest"):
+            self.assertTrue(self.plugin.action("send", ["m:Dialogue UI"]))
+        QTest.qWait(120)
+        row = self.ui.rect("g:dest")
+        self.assertTrue(self.view.viewport().rect().contains(row.center()))
+        self.assertEqual(self.ui.hit(row.center()), "g:dest")
+        self.assertIn("dest", self.ui.closed)
+        self.assertEqual(self.ui.group_selection, "g:dest")
+
+    def test_send_multiple_focuses_first_mod_in_descending_display_order(self):
+        self.long_send_layout()
+        self.view.sortByColumn(9, Qt.SortOrder.DescendingOrder)
+        QTest.qWait(80)
+        self.host.setPersistent(p.PLUGIN, p.SEND_NAVIGATION_KEY, "mod", True)
+        with patch.object(p, "choose_send_target", return_value="g:dest"):
+            self.assertTrue(self.plugin.action("send", ["m:Dialogue UI", "m:Smart Talk"]))
+        QTest.qWait(120)
+        self.assertEqual(self.ui.name(self.view.currentIndex()), "Smart Talk")
+        self.assertEqual(set(self.ui.selected()), {"m:Dialogue UI", "m:Smart Talk"})
+        self.assertTrue(self.view.viewport().rect().contains(self.ui.rect("m:Smart Talk").center()))
+
+    def test_send_filtered_target_and_user_scroll_do_not_force_a_later_jump(self):
+        self.long_send_layout()
+        self.host.setPersistent(p.PLUGIN, "sendNavigation", "separator", True)
+        self.proxy.setFilterFixedString("Patch A")
+        QTest.qWait(80)
+        bar = self.view.verticalScrollBar()
+        bar.setValue(22 * self.ui.unit)
+        pending = []
+        with patch.object(self.host, "onNextRefresh", side_effect=lambda cb, now: pending.append(cb)), \
+             patch.object(p, "choose_send_target", return_value="g:dest"):
+            self.assertTrue(self.plugin.action("send", ["m:Patch A"]))
+        # Change the filter while the native model is refreshing. The destination now has no visible members.
+        self.proxy.setFilterFixedString("Smart Talk")
+        QTest.qWait(80)
+        pending.pop()()
+        QTest.qWait(80)
+        self.assertNotEqual(self.ui.group_selection, "g:dest")
+        self.assertFalse(self.proxy.filterRegularExpression().match("Patch A").hasMatch())
+        self.proxy.setFilterFixedString("")
+        QTest.qWait(80)
+        with patch.object(self.host, "onNextRefresh", side_effect=lambda cb, now: pending.append(cb)), \
+             patch.object(p, "choose_send_target", return_value="g:dest"):
+            self.assertTrue(self.plugin.action("send", ["m:Other"]))
+        bar.setValue(20 * self.ui.unit)
+        bar.triggerAction(QtWidgets.QAbstractSlider.SliderAction.SliderSingleStepAdd)
+        chosen = bar.value()
+        pending.pop()()
+        QTest.qWait(80)
+        self.assertEqual(bar.value(), chosen)
 
     def test_send_cancel_or_profile_change_keeps_both_profiles_and_priorities(self):
         self.setup_groups()

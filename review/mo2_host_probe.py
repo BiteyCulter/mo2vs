@@ -3,6 +3,7 @@
 # Qt invokes these callbacks across a C++ boundary. Return every exception to the test runner.
 # ruff: noqa: BLE001
 
+import copy
 import json
 import os
 import time
@@ -120,6 +121,12 @@ class Probe(mobase.IPlugin):
                     self.exercise()
                 elif self.phase == "menus":
                     self.check_tool_and_alias()
+                    self.host.setPersistent(self.plugin.name(), "sendNavigation", "separator", True)
+                    self.click(self.point("m:Smart Talk"))
+                    self.send_to("m:Smart Talk", "m:Existing_separator", "Existing")
+                    check(self.ui.selected() == ["m:Existing_separator"], "native-only destination")
+                    self.plugin.move(["m:Smart Talk"], "m:Dialogue UI", "after")
+                    settle(350)
                     self.menu("m:Smart Talk", "新建虚拟分隔符", "菜单验收")
                     check("Smart Talk" in self.section("菜单验收")["children"])
                     test_key = "g:" + self.section("菜单验收")["id"]
@@ -142,8 +149,10 @@ class Probe(mobase.IPlugin):
                     check(self.ui.rect("g:" + group["id"]).bottom() < self.ui.rect("m:Native member").top())
                     self.send_to("m:Other", "g:" + self.section("对话")["id"], "对话")
                     check(self.section("对话")["children"] == [*MODS[:2], "Other"])
+                    self.check_send_navigation()
                 else:
                     saved = "g:" + self.section("对话")["id"]
+                    check(self.plugin.send_navigation() == "separator", "send preference survived restart")
                     check(saved[2:] in self.ui.closed and self.ui.rect("m:Smart Talk").height() == 0,
                           "collapsed group survived restart")
                     self.ui.toggle(saved)
@@ -189,7 +198,7 @@ class Probe(mobase.IPlugin):
                 tree.setCurrentItem(items[0])
                 version = dialog.findChild(W.QLabel, "versionLabel").text()
                 # MO2 2.5.2 displays the canonical four-part form in Settings.
-                check(version == "1.4.2.0", version)
+                check(version == "1.4.3.0", version)
                 switch = dialog.findChild(W.QCheckBox, "enabledCheckbox")
                 for enabled in (False, True, False):
                     switch.click()
@@ -446,7 +455,8 @@ class Probe(mobase.IPlugin):
         check([(g["id"], g["children"]) for g in added] ==
               [(targets[0][2:], []), (targets[1][2:], ["Patch A", "Other"])], added)
         check(self.section("补丁")["children"] == ["Patch B"])
-        check(self.ui.rect("m:Other").height() > 0)
+        check(d[2:] in self.ui.closed)
+        self.ui.toggle(d)
         self.plugin.move(["m:Patch A"], p, "inside_first")
         settle(350)
         self.plugin.move(["m:Other"], p, "after")
@@ -454,8 +464,11 @@ class Probe(mobase.IPlugin):
         for key in targets:
             self.menu(key, "移除", "保留内容")
         check(self.layout() == before)
+        self.set_send_navigation(d, "separator")
         self.click(self.point("m:Smart Talk"))
         self.send_to("m:Smart Talk", "m:Existing_separator", "Existing")
+        check(self.ui.selected() == ["m:Existing_separator"])
+        self.set_send_navigation(d, "stay")
         names = list(self.mods.allModsByProfilePriority())
         cut = names.index("Empty_separator")
         check(names[cut-2:cut] == ["Smart Talk Addon", "Smart Talk"], names)
@@ -463,6 +476,49 @@ class Probe(mobase.IPlugin):
         settle(350)
         check(self.layout() == before)
         self.record("send-to-separator", ["filtered nested duplicates", "scattered selection", "native target"])
+
+    def set_send_navigation(self, key, mode):
+        def configure(dialog):
+            combo = dialog.send_navigation
+            combo.setCurrentIndex(combo.findData(mode))
+            dialog.accept()
+        self.menu(key, "分隔符设置", configure)
+
+    def check_send_navigation(self):
+        original = copy.deepcopy(self.plugin.root)
+        section = type(original)
+        tree = section(children=self.plugin.order)
+        source = section("Source", "nav-source", MODS[:2])
+        dest = section("Destination", "nav-dest", ["Patch B", *[section(str(i), f"inside{i}") for i in range(50)]])
+        start = tree.children.index("Dialogue UI")
+        tree.children[start:start + 2] = [source, *[section(str(i), f"before{i}") for i in range(50)]]
+        end = tree.children.index("Patch B")
+        tree.children[end:end + 1] = [dest, *[section(str(i), f"after{i}") for i in range(50)]]
+        bar = self.view.verticalScrollBar()
+        for mode in ("mod", "separator", "stay"):
+            self.plugin.apply(copy.deepcopy(tree))
+            settle(180)
+            bar.setValue(0)
+            if dest.uid not in self.ui.closed:
+                self.ui.toggle("g:nav-dest")
+            self.set_send_navigation("g:nav-source", mode)
+            bar.setValue(self.ui.rect("g:nav-source").top() - 10)
+            start_y = self.ui.rect("g:nav-source").top()
+            self.click(self.point("m:Smart Talk"))
+            self.send_to("m:Smart Talk", "g:nav-dest", "Destination", count=51)
+            settle(300)
+            row = {"mod": "m:Smart Talk", "separator": "g:nav-dest", "stay": "g:nav-source"}[mode]
+            rect = self.ui.rect(row)
+            check(self.viewport.rect().contains(rect.center()) and self.ui.hit(rect.center()) == row,
+                  (mode, row, rect, self.viewport.rect(), bar.value()))
+            if mode != "stay":
+                check(self.ui.selected() == [row], (self.ui.selected(), row))
+            if mode == "stay":
+                check(abs(rect.top() - start_y) <= 1, (rect.top(), start_y))
+            check((dest.uid in self.ui.closed) == (mode != "mod"), mode)
+            self.plugin.apply(copy.deepcopy(original), ["Smart Talk"])
+            settle(350)
+        self.record("send-navigation", ["mod", "separator", "stay"])
 
     def check_tool_and_alias(self):
         errors = []
@@ -476,7 +532,7 @@ class Probe(mobase.IPlugin):
                     dialog.setTextValue("智能对话")
                     dialog.accept()
                 else:
-                    check(dialog is self.plugin.palette_dialog and dialog.windowTitle() == "分隔符配色设置")
+                    check(dialog is self.plugin.palette_dialog and dialog.windowTitle() == "分隔符设置")
                     dialog.reject()
                 seen.append(True)
             except Exception:
@@ -662,6 +718,7 @@ class Probe(mobase.IPlugin):
         check(set(Path(self.host.modsPath()).iterdir()) == folders)
         self.ui.toggle(d)
         check(d[2:] in self.ui.closed)
+        self.set_send_navigation(d, "separator")
 
     def edit_priority(self, name, priority):
         idx = self.index(name).siblingAtColumn(self.ui.prio_column)
@@ -705,7 +762,7 @@ class Probe(mobase.IPlugin):
             panel.enabled.setChecked(enabled)
             panel.mode.setCurrentIndex(panel.mode.findData(mode))
             dialog.findChild(W.QDialogButtonBox).button(W.QDialogButtonBox.StandardButton.Ok).click()
-        self.menu(key, "分隔符配色设置", configure)
+        self.menu(key, "分隔符设置", configure)
         self.click(self.point("m:Other"))
         settle(200)
         W.QApplication.sendEvent(self.viewport, C.QEvent(C.QEvent.Type.Leave))
@@ -717,7 +774,7 @@ class Probe(mobase.IPlugin):
         source.write_text(json.dumps(doc), encoding="utf-8")
 
         def edit(dialog, save):
-            check(dialog.windowTitle() == "分隔符配色设置")
+            check(dialog.windowTitle() == "分隔符设置")
             with patch.object(W.QFileDialog, "getOpenFileName", return_value=(str(source), "")):
                 dialog.import_button.click()
             with patch.object(W.QFileDialog, "getSaveFileName", return_value=(str(exported), "")):
@@ -727,9 +784,9 @@ class Probe(mobase.IPlugin):
             button = W.QDialogButtonBox.StandardButton.Ok if save else W.QDialogButtonBox.StandardButton.Cancel
             dialog.findChild(W.QDialogButtonBox).button(button).click()
 
-        self.menu(key, "分隔符配色设置", lambda dialog: edit(dialog, False))
+        self.menu(key, "分隔符设置", lambda dialog: edit(dialog, False))
         check(self.plugin.level_color(12) == "")
-        self.menu(key, "分隔符配色设置", lambda dialog: edit(dialog, True))
+        self.menu(key, "分隔符设置", lambda dialog: edit(dialog, True))
         check(self.plugin.level_color(12) == "#80224488")
         self.record("palette-settings-import-export", doc["levels"])
 
