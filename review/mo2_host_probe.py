@@ -122,9 +122,10 @@ class Probe(mobase.IPlugin):
                     self.check_tool_and_alias()
                     self.menu("m:Smart Talk", "新建虚拟分隔符", "菜单验收")
                     check("Smart Talk" in self.section("菜单验收")["children"])
+                    test_key = "g:" + self.section("菜单验收")["id"]
+                    self.send_to("m:Smart Talk", test_key, "菜单验收", cancel=True)
                     self.menu("m:Smart Talk", "一键导入")
                     check(self.section("Existing")["source_separator"] == "Existing_separator")
-                    test_key = "g:" + self.section("菜单验收")["id"]
                     self.menu(test_key, "折叠所有")
                     edit = self.main.findChild(W.QLineEdit, "modFilterEdit")
                     edit.setText("智能")
@@ -139,6 +140,8 @@ class Probe(mobase.IPlugin):
                     check("source_separator" not in group and group["children"] == ["Native member", "Smart Talk Addon"], group)
                     check(group.get("color") == "#ff356b76" and self.section("Empty")["children"] == [])
                     check(self.ui.rect("g:" + group["id"]).bottom() < self.ui.rect("m:Native member").top())
+                    self.send_to("m:Other", "g:" + self.section("对话")["id"], "对话")
+                    check(self.section("对话")["children"] == [*MODS[:2], "Other"])
                 else:
                     saved = "g:" + self.section("对话")["id"]
                     check(saved[2:] in self.ui.closed and self.ui.rect("m:Smart Talk").height() == 0,
@@ -186,7 +189,7 @@ class Probe(mobase.IPlugin):
                 tree.setCurrentItem(items[0])
                 version = dialog.findChild(W.QLabel, "versionLabel").text()
                 # MO2 2.5.2 displays the canonical four-part form in Settings.
-                check(version == "1.4.1.0", version)
+                check(version == "1.4.2.0", version)
                 switch = dialog.findChild(W.QCheckBox, "enabledCheckbox")
                 for enabled in (False, True, False):
                     switch.click()
@@ -320,6 +323,8 @@ class Probe(mobase.IPlugin):
                     modal.close()
 
         def choose():
+            def tr(source):
+                return C.QCoreApplication.translate("ModListContextMenu", source).replace("&", "").strip()
             menu = W.QApplication.activePopupWidget()
             try:
                 check(isinstance(menu, W.QMenu), str(menu))
@@ -330,7 +335,11 @@ class Probe(mobase.IPlugin):
                 if key.startswith("m:"):
                     check(menu.metaObject().className() == "ModListContextMenu")
                     check(menu.findChild(W.QMenu, "virtualSeparatorActions") is None)
-                    if label in ("新建虚拟分隔符", "一键导入", "Disable all matching mods",
+                    if label == "发送到分隔符":
+                        target = next(a.menu() for a in menu.actions() if a.menu() and
+                                      a.text().replace("&", "").strip() == tr("Send to... "))
+                        target.popup(menu.mapToGlobal(C.QPoint(menu.width(), 0)))
+                    elif label in ("新建虚拟分隔符", "一键导入", "Disable all matching mods",
                                  "Enable all matching mods", "Export to csv"):
                         target = next(a.menu() for a in menu.actions()
                                       if a.menu() and a.menu().metaObject().className() == "ModListGlobalContextMenu")
@@ -342,7 +351,8 @@ class Probe(mobase.IPlugin):
                         check(actions[i + 1].objectName() == "virtualModAlias")
                         check(actions[i + 1].shortcut() == G.QKeySequence("Shift+F2"))
                         self.check_menu_hover(menu, actions[i], actions[i + 1])
-                act = next(a for a in target.actions() if label in a.text().replace("&", ""))
+                command = tr("Separator...") if label == "发送到分隔符" else label
+                act = next(a for a in target.actions() if command in a.text().replace("&", ""))
                 if label == "折叠本级":
                     self.check_menu_hover(menu, act, next(a for a in menu.actions() if a.text() == "展开所有"))
                 if target is not menu:
@@ -392,6 +402,67 @@ class Probe(mobase.IPlugin):
         check(pixel(first) != plain and pixel(second) != hot, (plain, hot, pixel(first), pixel(second)))
         hover(second)
         check(pixel(first) == plain)
+
+    def send_to(self, source, destination, query, *, cancel=False, count=1):
+        def pick(dialog):
+            options = dialog.findChild(W.QListWidget, "choiceList")
+            edit = dialog.findChild(W.QLineEdit, "filterEdit")
+            original = [options.item(i).text() for i in range(options.count())]
+            role = Qt.ItemDataRole.UserRole
+            buttons = dialog.findChild(W.QDialogButtonBox)
+            ok = buttons.button(W.QDialogButtonBox.StandardButton.Ok)
+            edit.setText("NoSuchSeparatorXYZ")
+            check(not ok.isEnabled())
+            edit.setText(query)
+            settle(50)
+            labels = [options.item(i).text() for i in range(options.count())]
+            check(len(set(labels)) == count and len(labels) == count, (query, labels))
+            matches = [options.item(i) for i in range(options.count()) if options.item(i).data(role) == destination]
+            check(len(matches) == 1, (destination, query, original))
+            options.setCurrentItem(matches[0])
+            check(ok.isEnabled())
+            button = W.QDialogButtonBox.StandardButton.Cancel if cancel else W.QDialogButtonBox.StandardButton.Ok
+            buttons.button(button).click()
+        self.menu(source, "发送到分隔符", pick)
+
+    def check_send_targets(self, d, p):
+        before = self.layout()
+        targets = []
+        for _ in range(2):
+            self.menu(d, "新建子分隔符", "发送测试")
+            targets.append(self.ui.group_selection)
+        self.ui.toggle(d)
+        edit = self.main.findChild(W.QLineEdit, "modFilterEdit")
+        edit.setText("Other")
+        settle(350)
+        self.send_to("m:Other", targets[1], "对话 › 发送测试", cancel=True, count=2)
+        edit.clear()
+        settle(350)
+        check(d[2:] in self.ui.closed and self.order() == MODS)
+        self.click(self.point("m:Patch A"))
+        self.click(self.point("m:Other"), Qt.KeyboardModifier.ControlModifier)
+        self.send_to("m:Other", targets[1], "对话 › 发送测试", count=2)
+        added = self.section("对话")["children"][-2:]
+        check([(g["id"], g["children"]) for g in added] ==
+              [(targets[0][2:], []), (targets[1][2:], ["Patch A", "Other"])], added)
+        check(self.section("补丁")["children"] == ["Patch B"])
+        check(self.ui.rect("m:Other").height() > 0)
+        self.plugin.move(["m:Patch A"], p, "inside_first")
+        settle(350)
+        self.plugin.move(["m:Other"], p, "after")
+        settle(350)
+        for key in targets:
+            self.menu(key, "移除", "保留内容")
+        check(self.layout() == before)
+        self.click(self.point("m:Smart Talk"))
+        self.send_to("m:Smart Talk", "m:Existing_separator", "Existing")
+        names = list(self.mods.allModsByProfilePriority())
+        cut = names.index("Empty_separator")
+        check(names[cut-2:cut] == ["Smart Talk Addon", "Smart Talk"], names)
+        self.plugin.move(["m:Smart Talk"], d, "inside")
+        settle(350)
+        check(self.layout() == before)
+        self.record("send-to-separator", ["filtered nested duplicates", "scattered selection", "native target"])
 
     def check_tool_and_alias(self):
         errors = []
@@ -471,6 +542,7 @@ class Probe(mobase.IPlugin):
         self.record("native-menu-create", self.layout())
         self.check_group_across_cc("对话")
         d, p = ("g:" + self.section(name)["id"] for name in ("对话", "补丁"))
+        self.check_send_targets(d, p)
         self.set_rainbow(p, True, "horizontal")
         sequence = self.plugin.highlight.colors
         check((self.band_color(d), self.band_color(p)) == sequence[:2], "horizontal siblings")
@@ -673,6 +745,7 @@ class Probe(mobase.IPlugin):
         check(imported["children"] == ["Existing_separator", "Native member", "Smart Talk Addon"], imported)
         check(imported.get("color") == "#ff356b76", imported)
         key = "g:" + imported["id"]
+        self.send_to("m:Smart Talk", key, "Existing", cancel=True)
         check("m:Existing_separator" not in self.ui.locations and self.ui.hit(self.point(key)) == key)
         check(self.ui.rect(key).bottom() < self.ui.rect("m:Native member").top())
         check(self.band_color(key) == "#356b76", self.band_color(key))

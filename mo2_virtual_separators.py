@@ -1,6 +1,7 @@
 """MO2 2.5.x tool. Copy this file into the plugins folder next to ModOrganizer.exe."""
 
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass, field
 import copy
 import csv
@@ -142,6 +143,16 @@ def import_native_sections(root, separators, descending=False):
     return imported
 
 
+def inside_position(section, first):
+    position = 0 if first else len(section.children)
+    if section.source and len(section.children) > 1:
+        if first and section.children[0] == section.source:
+            position += 1
+        elif not first and section.children[-1] == section.source:
+            position -= 1
+    return position
+
+
 def move_in_tree(root, keys, target_key, where):
     parent, start, end = span(root, keys)
     block = parent.children[start:end]
@@ -155,12 +166,7 @@ def move_in_tree(root, keys, target_key, where):
         if where in ("inside", "inside_first"):
             if not isinstance(node, Section):
                 raise ValueError("只有虚拟分隔符可以容纳子项。")
-            dest, position = node, 0 if where == "inside_first" else len(node.children)
-            if node.source and len(node.children) > 1:
-                if position == 0 and node.children[0] == node.source:
-                    position = 1
-                elif position and node.children[-1] == node.source:
-                    position -= 1
+            dest, position = node, inside_position(node, where == "inside_first")
         elif where == "after":
             position += 1
     for child in block:
@@ -174,6 +180,114 @@ def move_in_tree(root, keys, target_key, where):
     del parent.children[start:end]
     dest.children[position:position] = block
     return [name for child in block for name in leaves(child)]
+
+
+def separator_choices(root, native, descending):
+    """Map destination keys to display paths and virtual headings to reveal."""
+    choices = {}
+    def visit(parent, path, ancestors):
+        titles = Counter(n.title for n in parent.children if isinstance(n, Section))
+        seen = Counter()
+        for node in reversed(parent.children) if descending else parent.children:
+            if isinstance(node, Section):
+                seen[node.title] += 1
+                label = node.title
+                total = titles[label]
+                if total > 1:
+                    ordinal = total + 1 - seen[label] if descending else seen[label]
+                    label += f" [{ordinal}/{total}]"
+                branch = (*path, label)
+                reveal = (*ancestors, node.uid)
+                choices[key_for(node)] = (" › ".join(branch), reveal)
+                visit(node, branch, reveal)
+            elif node in native and node != parent.source:
+                label = native[node] + "（原版）"
+                choices[key_for(node)] = (" › ".join((*path, label)), ancestors)
+    visit(root, (), ())
+    return choices
+
+
+def choose_send_target(parent, choices, keys):
+    dialog = W.QDialog(parent)
+    dialog.setWindowTitle("发送到分隔符")
+    dialog.resize(400, 450)
+    layout = W.QVBoxLayout(dialog)
+    edit = W.QLineEdit()
+    edit.setObjectName("filterEdit")
+    edit.setPlaceholderText("筛选分隔符名称或路径")
+    layout.addWidget(edit)
+    rows = W.QListWidget()
+    rows.setObjectName("choiceList")
+    layout.addWidget(rows)
+    buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
+    layout.addWidget(buttons)
+    ok = buttons.button(W.QDialogButtonBox.StandardButton.Ok)
+    role = Qt.ItemDataRole.UserRole
+    def populate(text):
+        needle = text.strip().casefold()
+        rows.clear()
+        for key, (label, _) in choices.items():
+            if key not in keys and needle in label.casefold():
+                W.QListWidgetItem(label, rows).setData(role, key)
+        if rows.count() == 1:
+            rows.setCurrentRow(0)
+        elif not rows.count():
+            empty = W.QListWidgetItem("没有匹配的分隔符" if needle else "没有可用的目标分隔符", rows)
+            empty.setFlags(Qt.ItemFlag.NoItemFlags)
+        ok.setEnabled(bool(rows.selectedItems()))
+
+    rows.itemSelectionChanged.connect(lambda: ok.setEnabled(bool(rows.selectedItems())))
+    rows.itemDoubleClicked.connect(lambda item, column=0: dialog.accept() if item.data(role) else None)
+    edit.textChanged.connect(populate)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    populate("")
+    try:
+        if dialog.exec() == W.QDialog.DialogCode.Accepted and rows.selectedItems():
+            return rows.selectedItems()[0].data(role)
+        return None
+    finally:
+        dialog.deleteLater()
+
+
+def send_members(root, keys, target_key, native, descending):
+    """Gather selected mods in priority order and append them at the visual end."""
+    target = locate(root, target_key)
+    if not target or target_key in keys:
+        raise ValueError("请选择另一个分隔符。")
+    parent, _, node = target
+    if isinstance(node, str) and node not in native:
+        raise ValueError("目标分隔符已变化。")
+    if not keys or any(not key.startswith("m:") for key in keys):
+        raise ValueError("请先选择要发送的模组。")
+    wanted = {key[2:] for key in keys}
+    moving, parents = [], set()
+    def collect(group):
+        for child in group.children:
+            if isinstance(child, Section):
+                collect(child)
+            elif child in wanted:
+                if child == group.source:
+                    raise ValueError("请通过虚拟标题移动已导入的分隔符。")
+                moving.append(child)
+                parents.add(group)
+    collect(root)
+    if len(moving) != len(wanted):
+        raise ValueError("所选模组已变化，请重新选择。")
+    for group in parents:
+        group.children = [c for c in group.children if c not in wanted]
+    if isinstance(node, Section):
+        parent, cut = node, inside_position(node, descending)
+    else:
+        # Preserve existing virtual subtrees at the next physical boundary.
+        visual = parent.children[::-1] if descending else parent.children
+        cut = visual.index(node) + 1
+        while cut < len(visual) and not any(name in native for name in leaves(visual[cut])):
+            cut += 1
+        if descending:
+            cut = len(visual) - cut
+    parent.children[cut:cut] = moving
+    return moving
 
 
 def encode_layout(root):
@@ -403,12 +517,16 @@ def apply_block(mods, before, after, moving, undo):
         return
     if not moving or len(set(moving)) != len(moving):
         raise ValueError("所选模组区间无效。")
-    first, target, count = before.index(moving[0]), after.index(moving[0]), len(moving)
-    if (before[first:first+count] != moving or after[target:target+count] != moving
-            or before[:first] + before[first+count:] != after[:target] + after[target+count:]):
+    selected = set(moving)
+    target, count = after.index(moving[0]), len(moving)
+    if ([n for n in before if n in selected] != moving or after[target:target+count] != moving
+            or [n for n in before if n not in selected] != after[:target] + after[target+count:]):
         raise ValueError("模组顺序已变化，请刷新后重试。")
     work = list(before)
-    indices = range(count) if target < first else reversed(range(count))
+    # Scattered selections may approach the destination from both sides.
+    ranks = {name: i for i, name in enumerate(before)}
+    indices = [i for i in reversed(range(count)) if ranks[moving[i]] < target + i]
+    indices.extend(i for i, name in enumerate(moving) if ranks[name] > target + i)
     for offset in indices:
         name = moving[offset]
         pos = target + offset
@@ -1859,6 +1977,10 @@ class NativeList(QtCore.QObject):
             self.search_closed.difference_update(uid for uid, closed in updates.items() if not closed)
             self.search_closed.update(uid for uid, closed in updates.items() if closed)
 
+    def reveal_groups(self, uids):
+        self.write_folds({uid: False for uid in uids if uid in self.closed
+                          or self.fold_settings.contains(self.fold_key(uid))})
+
     def toggle(self, key):
         self.plugin.require_current()
         self.write_folds({key[2:]: key[2:] not in self.closed})
@@ -2227,6 +2349,8 @@ class MenuHook(QtCore.QObject):
                     elif act is None and menu_type == "ModListGlobalContextMenu" and op != "others":
                         widget.addAction(label).triggered.connect(lambda checked=False, op=op: plugin.action(op, []))
             if menu_type == "ModListContextMenu" and widget.parentWidget() is native.view:
+                if any(isinstance(node, Section) for node in plugin.root.children):
+                    self.extend_send_menu(widget, keys)
                 if native.can_alias(keys) and widget.findChild(QtGui.QAction, "virtualModAlias") is None:
                     rename = QtCore.QCoreApplication.translate(menu_type, "Rename Mod...").replace("&", "")
                     actions = widget.actions()
@@ -2262,6 +2386,23 @@ class MenuHook(QtCore.QObject):
             self.owner.plugin.report(error)
         return False
 
+    def extend_send_menu(self, menu, keys):
+        def title(source):
+            return QtCore.QCoreApplication.translate("ModListContextMenu", source).replace("&", "").strip()
+        send_title, separator_title = title("Send to... "), title("Separator...")
+        submenu = next((a.menu() for a in menu.actions() if a.text().replace("&", "").strip() == send_title), None)
+        if submenu is None or submenu.findChild(QtGui.QAction, "virtualSendToSeparator") is not None:
+            return
+        for stock in submenu.actions():
+            if stock.text().replace("&", "").strip() == separator_title:
+                action = QtGui.QAction(stock.icon(), stock.text(), submenu)
+                action.setObjectName("virtualSendToSeparator")
+                action.setEnabled(stock.isEnabled() and bool(keys) and all(k.startswith("m:") for k in keys))
+                action.triggered.connect(lambda checked=False, k=tuple(keys): self.owner.plugin.action("send", k))
+                submenu.insertAction(stock, action)
+                submenu.removeAction(stock)
+                break
+
 
 class VirtualSeparators(mobase.IPluginTool):
     def __init__(self):
@@ -2290,7 +2431,7 @@ class VirtualSeparators(mobase.IPluginTool):
         return "在 MO2 原生左栏管理无目录分隔符和模组别名，并同步当前配置档的真实优先级。"
 
     def version(self):
-        return mobase.VersionInfo(1, 4, 1)
+        return mobase.VersionInfo(1, 4, 2)
 
     def settings(self):
         return []
@@ -2439,7 +2580,7 @@ class VirtualSeparators(mobase.IPluginTool):
             self.schedule()
             raise RuntimeError("配置档或顺序已变化，请在更新后的列表上重试。")
 
-    def apply(self, root, moving=(), selected=None, uninstall=(), reveal=None):
+    def apply(self, root, moving=(), selected=None, uninstall=(), reveal=()):
         self.require_current()
         before = self.order
         removal = None
@@ -2455,9 +2596,9 @@ class VirtualSeparators(mobase.IPluginTool):
             self.root, self.raw, self.order = root, raw, list(leaves(root))
             self.members = set(self.order)
             if self.ui:
-                if reveal and (reveal in self.ui.closed or self.ui.fold_settings.contains(self.ui.fold_key(reveal))):
+                if reveal:
                     try:
-                        self.ui.write_folds({reveal: False})
+                        self.ui.reveal_groups(reveal)
                     except (OSError, RuntimeError) as error:
                         self.report(error)
                 self.ui.rebuild()
@@ -2486,8 +2627,30 @@ class VirtualSeparators(mobase.IPluginTool):
         moving = move_in_tree(root, keys, dest, where)
         if encode_layout(root) == encode_layout(self.root):
             return False
-        reveal = dest[2:] if dest and where in ("inside", "inside_first") else None
+        reveal = (dest[2:],) if dest and where in ("inside", "inside_first") else ()
         return self.apply(root, moving, keys[0], reveal=reveal)
+
+    def send_to_separator(self, keys):
+        checkpoint = (self.path, self.raw, self.order)
+        descending = self.ui.view.header().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+        native = {name: name[:-10] for name in self.order if name.casefold().endswith("_separator")
+                  and self.mods.getMod(name).isSeparator()}
+        choices = separator_choices(self.root, native, descending)
+        target = choose_send_target(self.main, choices, keys)
+        if target is None:
+            return False
+        self.require_current()
+        if checkpoint != (self.path, self.raw, self.order):
+            raise RuntimeError("配置档或分组已变化，请重新选择发送目标。")
+        root = copy.deepcopy(self.root)
+        moving = send_members(root, keys, target, native, descending)
+        reveal = choices[target][1]
+        if encode_layout(root) != self.raw:
+            return self.apply(root, moving, reveal=reveal)
+        if reveal:
+            self.ui.reveal_groups(reveal)
+            self.ui.rebuild()
+        return True
 
     def alias(self, name):
         if name not in self.aliases:
@@ -2702,6 +2865,8 @@ class VirtualSeparators(mobase.IPluginTool):
             self.require_current()
             if which == "import":
                 return self.import_native()
+            if which == "send":
+                return self.send_to_separator(keys)
             if which in ("level_color", "reset_level_color"):
                 return self.change_level_color(keys[0], which == "reset_level_color")
             checkpoint = (self.path, self.raw, self.order)
@@ -2757,7 +2922,7 @@ class VirtualSeparators(mobase.IPluginTool):
                     self.ui.combo.setCurrentIndex(0)
                 self.ui.view.sortByColumn(self.ui.prio_column, Qt.SortOrder.AscendingOrder)
                 self.refresh()
-            return self.apply(root, selected=result, reveal=node.uid if which == "child" else None)
+            return self.apply(root, selected=result, reveal=(node.uid,) if which == "child" else ())
         except Exception as error:
             self.report(error)
             return False

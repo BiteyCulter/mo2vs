@@ -114,6 +114,23 @@ class Dialogs(unittest.TestCase):
         self.plugin.apply(self.R)
         app.processEvents()
 
+    def test_send_cancel_or_profile_change_keeps_both_profiles_and_priorities(self):
+        self.setup_groups()
+        old = self.P.read_bytes()
+        other = self.path / "secondary"
+        other.mkdir()
+        def switch(*args):
+            self.host.path = other
+            return "g:patch"
+        for pick in (lambda *args: None, switch):
+            with patch.object(p, "choose_send_target", side_effect=pick):
+                self.assertFalse(self.plugin.action("send", ["m:Dialogue UI", "m:Other"]))
+            self.assertEqual(self.P.read_bytes(), old)
+            self.assertFalse((other / p.LAYOUT_FILE).exists())
+            self.assertEqual(self.mods.moves, [])
+        self.assertIn("配置档", self.plugin.last_error)
+        self.host.path = self.path
+
     def mouse(self, a, b):
         vp=self.view.viewport()
         QTest.mousePress(vp,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier,a)

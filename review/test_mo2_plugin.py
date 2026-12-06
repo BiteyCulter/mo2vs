@@ -90,6 +90,41 @@ class Organizer:
     def onPluginDisabled(self,name,fn):self.callbacks["disable"]=fn
 
 class Core(unittest.TestCase):
+    def test_send_destinations_keep_ids_across_sort_and_hide_imported_markers(self):
+        native = {"Old_separator": "Old", "Stock_separator": "Stock"}
+        old = p.Section("Imported", "old", ["Old_separator", "member"], source="Old_separator")
+        parent = p.Section("Parent", "parent", [p.Section("Same", "one"), old, p.Section("Same", "two")])
+        tree = p.Section(children=[parent, "Stock_separator"])
+        expected = {
+            "g:parent": ("Parent", ("parent",)),
+            "g:one": ("Parent › Same [1/2]", ("parent", "one")),
+            "g:old": ("Parent › Imported", ("parent", "old")),
+            "g:two": ("Parent › Same [2/2]", ("parent", "two")),
+            "m:Stock_separator": ("Stock（原版）", ()),
+        }
+        for desc in (False, True):
+            result = p.separator_choices(tree, native, desc)
+            self.assertEqual(result, expected)
+            self.assertEqual(list(result), ["m:Stock_separator", "g:parent", "g:two", "g:old", "g:one"]
+                             if desc else list(expected))
+
+    def test_send_preserves_native_boundaries_in_both_directions(self):
+        native = {"Old_separator": "Old", "End_separator": "End"}
+        for desc in (False, True):
+            old = p.Section("Imported", "old", ["Old_separator", "member"], source="Old_separator")
+            root = p.Section(children=["A", old, "B", "End_separator", "C", "D"])
+            self.assertEqual(p.send_members(root, ["m:D", "m:A"], "m:End_separator", native, desc), ["A", "D"])
+            self.assertEqual(root.children, [old, "B", "End_separator", "C", "A", "D"] if not desc else
+                             [old, "A", "D", "B", "End_separator", "C"])
+            p.send_members(root, ["m:D", "m:B"], "g:old", native, desc)
+            self.assertEqual(old.children, ["Old_separator", "D", "B", "member"] if desc else
+                             ["Old_separator", "member", "B", "D"])
+            original = p.encode_layout(root)
+            for keys in (["m:Old_separator"], ["m:B", "m:missing"], ["g:old"]):
+                with self.assertRaises(ValueError):
+                    p.send_members(root, keys, "m:End_separator", native, desc)
+                self.assertEqual(original, p.encode_layout(root))
+
     def test_alias_terms_use_native_remainder_and_not_name_prefixes(self):
         aliases = {"Smart Talk": "智能对话", "Other": "对话补丁", "Smart Talk Addon": ""}
         self.assertEqual(p.alias_queries("对话 tALk||Other", aliases, aliases.get),
@@ -173,6 +208,29 @@ class Core(unittest.TestCase):
                         self.assertEqual(final,mods.names)
                         self.assertLessEqual(len(mods.moves),len(block));count+=1
         print("block arrangements:",count)
+
+    def test_send_scattered_mods_and_native_priority_rollback(self):
+        source = list("ABCDEFG")
+        for count in range(1, len(source) + 1):
+            for selection in itertools.combinations(source, count):
+                moving = list(selection)
+                others = [n for n in source if n not in selection]
+                for cut in range(len(others) + 1):
+                    after = others[:cut] + moving + others[cut:]
+                    mods = Mods(source)
+                    p.apply_block(mods, source, after, moving, [])
+                    self.assertEqual(mods.names, after)
+                    self.assertTrue(all(name in selection for name, _ in mods.moves))
+                    self.assertLessEqual(len(mods.moves), count)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / p.LAYOUT_FILE
+            mods = Mods(source)
+            mods.fail_at = 2
+            with self.assertRaises(RuntimeError):
+                p.commit_layout(path, None, source, p.Section(children=list("BDFACEG")), list("ACE"),
+                                mods, lambda: path)
+            self.assertEqual(mods.names, source)
+            self.assertFalse(path.exists())
     def test_duplicate_nested_and_empty(self):
         g=p.Section("补丁","a",["A",p.Section("补丁","b",[]),p.Section("补丁","c",["B"])])
         root=p.Section(children=[g,p.Section("补丁","d",[]),"C"])

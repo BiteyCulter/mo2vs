@@ -1,6 +1,6 @@
 # MO2 虚拟分隔符与别名 · Virtual Separators and Aliases
 
-[简体中文](#简体中文) · [English](#english) · [下载 / Download v1.4.1][zip] · [发行说明 / Release notes][release]
+[简体中文](#简体中文) · [English](#english) · [下载 / Download v1.4.2][zip] · [发行说明 / Release notes][release]
 
 ## 简体中文
 
@@ -8,9 +8,9 @@
 
 ### 安装或升级
 
-1. 下载 [`mo2vs-1.4.1.zip`][zip]，关闭 MO2，将 ZIP 解压到 `ModOrganizer.exe` 所在目录。插件使用 MO2 自带的 Python 和 PyQt6。
+1. 下载 [`mo2vs-1.4.2.zip`][zip]，关闭 MO2，将 ZIP 解压到 `ModOrganizer.exe` 所在目录。插件使用 MO2 自带的 Python 和 PyQt6。
 2. 确认文件位于 `plugins/mo2_virtual_separators.py`。升级时覆盖同名文件，将改过名字的旧副本移出 `plugins`，然后启动 MO2。已有配置档会继续加载原有分组。
-3. 点击 **工具 → 工具插件 → 虚拟分隔符与别名**，直接打开配色设置。MO2 2.5.2 会将本版显示为 `1.4.1.0`。
+3. 点击 **工具 → 工具插件 → 虚拟分隔符与别名**，直接打开配色设置。MO2 2.5.2 会将本版显示为 `1.4.2.0`。
 
 ### 使用左栏
 
@@ -18,6 +18,7 @@
 | --- | --- |
 | 新建分组 | 将左栏分组设为「无」，按优先级排序。连续选中同一级的 Mod，右键 **所有模组 → 新建虚拟分隔符…**。单选一个 Mod 时，从该项起直到下一个同级分隔符之前的连续 Mod 会一起归入新组。 |
 | 移动或嵌套 | 把组标题拖到另一个标题中央可嵌套，拖到上下边缘可插入同级。拖到组外 Mod 行中央时，向上拖放到该行上方，向下拖放到下方。 |
+| 发送到分隔符（1.4.2 起） | 选中一个或多个 Mod，右键 **发送到… → 分隔符…**。按名称或完整路径筛选目标，折叠组和空组也可以选择。同一父组下的重名分隔符用序号区分。确认后，所选 Mod 按原顺序移至目标组末尾。已有原版分隔符也可作为目标。 |
 | 设置别名 | 单选普通 Mod，按 **Shift+F2**，或在右键一级菜单的「重命名模组」下方选「设置模组别名…」。显示格式为 `别名(原名)`，文件夹保留原名。**F2** 仍可原生重命名。 |
 | 展开与折叠（1.4.0 起） | 右键分隔符可「展开所有」「折叠所有」或「折叠其他」。折叠其他会打开当前组及其上级，保留当前组内部原有的展开状态。Shift+点击箭头可递归切换当前分支，Shift+← / Shift+→ 可分别折叠或展开整个分支。 |
 | 折叠本级 / 展开本级（1.4.1 起） | 右键第二级或更深的分隔符。只要同一父组下还有分隔符展开，菜单就显示「折叠本级」；全部收起时显示「展开本级」。例如在 `1 → a` 上操作，只切换 1 的直接子分隔符 a、b、c，保留孙组和 2 下各组的状态。顶层没有此项。 |
@@ -50,9 +51,9 @@ Organize mods in Mod Organizer 2’s native left pane with virtual separators. G
 
 ### Install or upgrade
 
-1. Download [`mo2vs-1.4.1.zip`][zip], close MO2, and extract the ZIP beside `ModOrganizer.exe`. The plugin uses the Python and PyQt6 bundled with MO2.
+1. Download [`mo2vs-1.4.2.zip`][zip], close MO2, and extract the ZIP beside `ModOrganizer.exe`. The plugin uses the Python and PyQt6 bundled with MO2.
 2. Check that the installed file is `plugins/mo2_virtual_separators.py`. To upgrade, replace that file, move any renamed older copies out of `plugins`, and restart MO2. Existing profiles keep their layouts.
-3. Choose **Tools → Tool Plugins → 虚拟分隔符与别名** to open color settings directly. MO2 2.5.2 displays this release as `1.4.1.0`. The plugin’s own commands are labeled in Chinese; the labels below match the UI.
+3. Choose **Tools → Tool Plugins → 虚拟分隔符与别名** to open color settings directly. MO2 2.5.2 displays this release as `1.4.2.0`. The plugin’s own commands are labeled in Chinese; the labels below match the UI.
 
 ### Use the left pane
 
@@ -60,6 +61,7 @@ Organize mods in Mod Organizer 2’s native left pane with virtual separators. G
 | --- | --- |
 | Create a group | Turn off left-pane grouping and sort by priority. Select consecutive mods at the same level, then right-click **All Mods → 新建虚拟分隔符…**. Selecting a single mod groups it with the following mods up to the next separator at that level. |
 | Move or nest | Drop a heading on the center of another heading to nest it, or on its upper or lower edge to place it at the same level. Drop on the center of a mod outside the group to land above it when dragging up or below it when dragging down. |
+| Send to a separator (1.4.2+) | Select one or more mods and right-click **Send to… → Separator…**. Search by name or full path. The picker includes collapsed groups, empty groups and native separators. Numbers distinguish siblings with the same name. Confirm to move the selected mods to the end of the destination in their original order. |
 | Set an alias | Select one ordinary mod and press **Shift+F2**, or choose **设置模组别名…** directly below **Rename Mod…** in the context menu. The label becomes `Alias(Original Name)`; the folder keeps its original name. **F2** still performs a native rename. |
 | Expand and collapse (1.4.0+) | Right-click a heading for **展开所有** (expand all), **折叠所有** (collapse all), or **折叠其他** (collapse others). Collapse others opens the target and its ancestors and keeps the fold choices within that branch. Shift-click its arrow to toggle a whole branch, or use Shift+Left / Shift+Right to collapse / expand it recursively. |
 | Collapse / expand siblings (1.4.1+) | Right-click a nested heading. **折叠本级** collapses all direct sibling headings, including the one you clicked. Once all are closed, the same entry becomes **展开本级**. For example, on `1 → a` it affects a, b and c under 1. Deeper fold choices and the branches under 2 are preserved. This entry is omitted at the top level. |
@@ -112,5 +114,5 @@ python -m unittest review.test_mo2_plugin review.test_native -v
 python -B review/run_mo2_acceptance.py 'C:\path\to\ModOrganizer'
 ```
 
-[zip]: https://github.com/BiteyCulter/mo2vs/releases/download/v1.4.1/mo2vs-1.4.1.zip
-[release]: https://github.com/BiteyCulter/mo2vs/releases/tag/v1.4.1
+[zip]: https://github.com/BiteyCulter/mo2vs/releases/download/v1.4.2/mo2vs-1.4.2.zip
+[release]: https://github.com/BiteyCulter/mo2vs/releases/tag/v1.4.2
